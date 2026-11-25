@@ -21,7 +21,7 @@ export class CurClient {
     private readonly maxBytes: number,
   ) {}
 
-  async listObjects(period: string): Promise<CurObject[]> {
+  async listCURObjects(period: string): Promise<CurObject[]> {
     const root = this.prefix.replace(/^\/+|\/+$/g, "");
     const prefix = `${root ? `${root}/` : ""}data/BILLING_PERIOD=${period}/`;
     const objects: CurObject[] = [];
@@ -59,19 +59,29 @@ export class CurClient {
     return objects;
   }
 
-  async *readRows(objects: CurObject[]): AsyncGenerator<CurRow> {
-    for (const object of objects) yield* this.rowsFromObject(object.key);
+  // Performs a fetch and parse on each cur object / file, 
+  // streaming the response in CURRow type to caller
+  async *fetchCURData(objects: CurObject[]): AsyncGenerator<CurRow> {
+    for (const object of objects) yield* this.getRowsFromObject(object.key);
   }
 
-  private async *rowsFromObject(key: string): AsyncGenerator<CurRow> {
+  // Fetches an object from S3 then parses its contents
+  // streaming the response as a CURRow type to the caller
+  private async *getRowsFromObject(key: string): AsyncGenerator<CurRow> {
+    // Fetch the object from S3, by key
     const result = await this.s3.send(
       new GetObjectCommand({ Bucket: this.bucket, Key: key }),
     );
     if (!result.Body) throw new Error(`S3 returned an empty body for ${key}`);
+    // Decompress
     const body = result.Body as Readable;
     const input = key.endsWith(".gz") ? body.pipe(createGunzip()) : body;
+
+    // Parse the CSV and turn it into rows; each row as an object keyed by CSV column headers
     const parser = parse({ columns: true, bom: true, skip_empty_lines: true });
     input.pipe(parser);
+
+    // Read the parsed rows from the parser incrementally (not all at once) and passes them to the caller
     for await (const row of parser) yield row as CurRow;
   }
 }

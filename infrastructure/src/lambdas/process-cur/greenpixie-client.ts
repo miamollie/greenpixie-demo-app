@@ -2,7 +2,10 @@ import {
   GetSecretValueCommand,
   SecretsManagerClient,
 } from "@aws-sdk/client-secrets-manager";
+import { setTimeout as delay } from "node:timers/promises";
 import { joinKey } from "./emissions";
+
+const MIN_REQUEST_INTERVAL_MS = 2_000;
 
 interface RateCardRecord {
   rate_code?: string;
@@ -19,6 +22,8 @@ interface RateCardPage {
 
 export class GreenpixieClient {
   private readonly apiRoot = "https://api.greenpixie.com";
+  private lastRequestAt = 0;
+  private requestCount = 0;
 
   constructor(
     private readonly secrets: SecretsManagerClient,
@@ -35,6 +40,9 @@ export class GreenpixieClient {
     let nextUrl: string | null =
       `${this.apiRoot}/v1/ratecards/cloud/aws/full?${query}`;
     let version = "unknown";
+    let pageCount = 0;
+    let recordCount = 0;
+    const requestCountAtStart = this.requestCount;
     const rates = new Map<string, number | null>();
 
     while (nextUrl) {
@@ -42,9 +50,19 @@ export class GreenpixieClient {
       if (url.protocol !== "https:" || url.hostname !== "api.greenpixie.com") {
         throw new Error("Greenpixie pagination returned an unexpected URL");
       }
-      const page = await this.getJson<RateCardPage>(url.toString(), token);
-      for (const item of this.objectRecords(page)) {
-        if (!item.rate_code || !item.pricing_unit) continue;
+      pageCount += 1;
+      const page = await this.getJson<RateCardPage>(
+        url.toString(),
+        token,
+        pageCount,
+      );
+      const records = this.objectRecords(page);
+      recordCount += records.length;
+      for (const item of records) {
+        if (!item.rate_code || !item.pricing_unit) {
+          console.log("Skipping item: missing rate code / pricing unit");
+          continue;
+        }
         const code = String(item.rate_code);
         const unit = String(item.pricing_unit);
         const key = joinKey(code, unit);
@@ -63,12 +81,31 @@ export class GreenpixieClient {
           factor !== null && Number.isFinite(factor) ? factor : null,
         );
       }
+      console.info(
+        JSON.stringify({
+          event: "greenpixie_rate_card_page_processed",
+          page: pageCount,
+          pageRecordCount: records.length,
+          totalRecordCount: recordCount,
+          rateCount: rates.size,
+          hasNextPage: Boolean(page.links?.next),
+        }),
+      );
       nextUrl = page.links?.next
         ? new URL(page.links.next, this.apiRoot).toString()
         : null;
     }
 
     if (!rates.size) throw new Error("Greenpixie returned no rate-code rows");
+    console.info(
+      JSON.stringify({
+        event: "greenpixie_rate_card_fetched",
+        pageCount,
+        requestCount: this.requestCount - requestCountAtStart,
+        recordCount,
+        rateCount: rates.size,
+      }),
+    );
     return { rates, version };
   }
 
@@ -86,15 +123,84 @@ export class GreenpixieClient {
     }
   }
 
-  private async getJson<T>(url: string, token: string): Promise<T> {
-    const response = await fetch(url, {
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!response.ok) {
-      throw new Error(`Greenpixie API returned HTTP ${response.status}`);
+  private async getJson<T>(
+    url: string,
+    token: string,
+    pageNumber: number,
+  ): Promise<T> {
+    await this.waitForRequestSlot();
+    const requestNumber = ++this.requestCount;
+    const startedAt = Date.now();
+    console.info(
+      JSON.stringify({
+        event: "greenpixie_request_started",
+        requestNumber,
+        pageNumber,
+        endpoint: new URL(url).pathname,
+      }),
+    );
+
+    let responseStatus: number | undefined;
+    try {
+      const response = await fetch(url, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(30_000),
+      });
+      responseStatus = response.status;
+      if (response.status === 429) {
+        const rateLimitHeaders = Object.fromEntries(
+          [...response.headers].filter(([name]) =>
+            /^(retry-after|ratelimit.*|x-ratelimit.*|x-rate-limit.*)$/i.test(
+              name,
+            ),
+          ),
+        );
+        console.warn(
+          JSON.stringify({
+            event: "greenpixie_rate_limited",
+            requestNumber,
+            pageNumber,
+            status: response.status,
+            rateLimitHeaders,
+          }),
+        );
+      }
+      if (!response.ok) {
+        throw new Error(`Greenpixie API returned HTTP ${response.status}`);
+      }
+      const data = (await response.json()) as T;
+      console.info(
+        JSON.stringify({
+          event: "greenpixie_request_completed",
+          requestNumber,
+          pageNumber,
+          status: response.status,
+          durationMs: Date.now() - startedAt,
+        }),
+      );
+      return data;
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          event: "greenpixie_request_failed",
+          requestNumber,
+          pageNumber,
+          status: responseStatus,
+          durationMs: Date.now() - startedAt,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
+      throw error;
     }
-    return (await response.json()) as T;
+  }
+
+  private async waitForRequestSlot(): Promise<void> {
+    const waitMs = this.lastRequestAt + MIN_REQUEST_INTERVAL_MS - Date.now();
+    if (waitMs > 0) await delay(waitMs);
+    this.lastRequestAt = Date.now();
   }
 
   private objectRecords(page: RateCardPage): RateCardRecord[] {

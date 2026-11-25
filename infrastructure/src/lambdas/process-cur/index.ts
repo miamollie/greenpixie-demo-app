@@ -34,11 +34,11 @@ export async function handler() {
     throw new Error("gridPeriod must use YYYY-MM format");
 
   const [objects, { rates, version }] = await Promise.all([
-    curClient.listObjects(period),
+    curClient.listCURObjects(period),
     greenpixieClient.fetchRateCard(),
   ]);
   const { totals, matchedRows } = await Emissions.calculateRows(
-    curClient.readRows(objects),
+    curClient.fetchCURData(objects),
     rates,
   );
   const history = await emissions.publish(period, totals, version);
