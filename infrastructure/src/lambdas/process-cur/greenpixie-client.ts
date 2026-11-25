@@ -29,12 +29,11 @@ export class GreenpixieClient {
     const token = await this.getApiKey();
     // Search params limited to what is available in the free tier (EC2 only)
     const query = new URLSearchParams({
-      include_totals: "true",
       limit: "1000",
       line_item_product_code: "AmazonEC2",
     });
     let nextUrl: string | null =
-      `${this.apiRoot}/v1/ratecards/cloud/aws/usage?${query}`;
+      `${this.apiRoot}/v1/ratecards/cloud/aws/full?${query}`;
     let version = "unknown";
     const rates = new Map<string, number | null>();
 
