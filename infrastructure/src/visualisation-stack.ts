@@ -20,13 +20,19 @@ export class CarbonVisualiserStack extends cdk.Stack {
   ) {
     super(scope, id, props);
 
+    // TODO if no siteDomainName exists, don't bother setting these
     const siteDomainName = props?.siteDomainName;
     const cloudFrontCertificateArn = props?.cloudFrontCertificateArn;
-    if (Boolean(siteDomainName) !== Boolean(cloudFrontCertificateArn)) {
+    if (
+      siteDomainName &&
+      cloudFrontCertificateArn &&
+      Boolean(siteDomainName) !== Boolean(cloudFrontCertificateArn)
+    ) {
       throw new Error(
         "Set both siteDomainName and cloudFrontCertificateArn to configure a custom domain.",
       );
     }
+
     if (
       cloudFrontCertificateArn &&
       !cloudFrontCertificateArn.includes(":acm:us-east-1:")
@@ -85,6 +91,7 @@ export class CarbonVisualiserStack extends cdk.Stack {
       enabled: true,
       httpVersion: cloudfront.HttpVersion.HTTP2,
       priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
+      // Only adds domainNames and certificate if both are provided
       ...(siteDomainName && cloudFrontCertificateArn
         ? {
             domainNames: [siteDomainName],

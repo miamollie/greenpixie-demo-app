@@ -274,11 +274,3 @@ A production pipeline would benefit from more comprehensive data-quality reporti
 | Delivery      | CloudFront           | HTTPS delivery without public S3 buckets           | Additional access-control or distribution needs         |
 
 The guiding principle is to use the smallest architecture that demonstrates the idea, while being explicit about the point at which that architecture stops being appropriate.
-
-## Further reading
-
-- [Greenpixie AWS CUR export guide](https://greenpixie.com/docs/guides/cloud-usage-data/aws)
-- [Greenpixie CUR enrichment guide](https://greenpixie.com/docs/guides/enrich-cur-api)
-- [AWS Lambda quotas](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html)
-- [Amazon Athena overview](https://docs.aws.amazon.com/athena/latest/ug/what-is.html)
-- [Glue Data Catalog with Athena](https://docs.aws.amazon.com/athena/latest/ug/data-sources-glue.html)

@@ -4,25 +4,28 @@ A little experiment in making cloud carbon emissions more visible.
 
 This project uses the [Greenpixie API](https://greenpixie.com/) to enrich AWS Cost and Usage Report (CUR) data with emissions factors, then turns the results into a simple dashboard.
 
-The idea is straightforward: **make cloud-carbon data visible, explore what it tells us, and give people something concrete to start a GreenOps conversation with.**
+The idea is straightforward: **make cloud-carbon data visible, understand what glues the data together, and give people something concrete to start a GreenOps conversation with.**
 
-It's a demonstration project, not a production-ready carbon-accounting pipeline. You can run it with the supplied sample data or connect it to your own AWS usage data.
+It's a demonstration project, not a production-ready carbon-accounting pipeline. If you'd like to give it a try, you can run it with the supplied sample data (curtesy of Greenpixie) or connect it to your own AWS usage data if you have access to that.
+
+Have a look at what you'll be building 👉  [Carbon Visualisation Demo](https://emissions.miamollie.dev).
+
+![img](./docs/screenshot-live-site.png)
 
 ## 👋 Who's this for?
 
-This is for the **eco-curious engineer**: someone interested in cloud sustainability who might not work in GreenOps or FinOps day to day.
+This is for the **eco-curious engineer*! Someone interested in cloud sustainability who might not work in GreenOps or FinOps day to day.
 
 Perhaps you:
 
-- are curious about what cloud emissions data actually looks like;
-- would like to show your team what cloud-carbon visibility could look like;
-- are looking for a small, tangible way to advocate for GreenOps in your organisation.
+- are curious about what cloud emissions data actually looks like
+- would like to show your team what cloud-carbon visibility could look like
+- are looking for a small, tangible way to advocate for GreenOps in your organisation
 
 Some familiarity with the following will help, but aren't required:
 
-- AWS accounts, IAM and the AWS CLI;
+- AWS accounts, and AWS CLI;
 - S3 and basic AWS billing concepts;
-- Cost and Usage Reports (CUR);
 - Node.js/npm and TypeScript if you want to explore or modify the code;
 - AWS CDK if you want to deploy or change the infrastructure.
 
@@ -31,7 +34,7 @@ Some familiarity with the following will help, but aren't required:
 
 Want see what you'll be doing? Here's the journey:
 
-1. Clone the repo — get the project onto your machine.
+1. Fork the repo — get the project onto your machine.
 2. Get a Greenpixie API key — you'll need this to retrieve emissions data.
 3. Choose your data source — use the supplied demo data or configure your own AWS CUR export.
 4. Configure your environment — set up your AWS credentials and project configuration.
@@ -39,8 +42,7 @@ Want see what you'll be doing? Here's the journey:
 6. Run a processing job — manually trigger the pipeline for a billing period to generate emissions data.
 7. Explore your dashboard — check out the live site and see what your cloud emissions look like.
 
-The detailed instructions are below. If you're interested in the implementation choices, see [Architecture and design decisions](./docs/architecture.md).
-
+The [detailed instructions](#-try-it-out) are below. If you're interested in the implementation choices, see [Architecture and design decisions](./docs/architecture.md).
 
 
 ## 🔍 What does it do?
@@ -50,9 +52,13 @@ The application brings together two data sources:
 1. **AWS CUR data** — what services and resources your account has been using.
 2. **Greenpixie rate-card data** — emissions factors associated with that cloud usage.
 
-A small processing pipeline joins the two datasets, calculates emissions and produces a JSON file for the dashboard.
+A small processing pipeline joins the two datasets, calculates emissions and produces a JSON file for the dashboard. The pipeline is triggered by a CRON that runs monthly*.  The output JSON file grows over time as new emissions data are generated. This data is displayed in the demo site, so you can see the changes over time.
 
-The JSON file will grow monthly as new emissions data are generated.
+#### *Why monthly?
+Greenpixie API data is updated monthly so it serves accurate emissions data, factoring in variations in carbon intensity during that time period. 
+
+CUR data exports can be configured to run hourly, daily or monthly, but whatever choice you make there's no guarantee that the report will be output as a single file, so all files in that period need to be read and processed. 
+
 
 ```text
 AWS CUR ──────────────┐
@@ -62,65 +68,41 @@ Greenpixie Rate Card ─┘
 
 The dashboard currently shows emissions trends over time, broken down by service.
 
-One important caveat: a change in emissions isn't necessarily a change in usage. It could also reflect changes in the underlying emissions factors. The current visualisation shows the trend but doesn't attempt to attribute the cause.
+#### One important caveat
+A change in emissions isn't necessarily a change in usage. It could also reflect changes in the underlying emissions factors. The current visualisation shows the trend but doesn't attempt to attribute the cause (usage/carbon intensity).
 
-## 🚀 Try it out
+## Try it out
 
-There are two ways to experiment with the project.
+### Step 1: 🍴 Fork the repo
 
-### Option 1: Use the supplied demo data
+Fork this repo via the Github UI, or from the CLI.
 
-The quickest route. You can deploy the application and run the processing pipeline with sample AWS usage data, without having to configure a real CUR export.
+<!-- TODO add more instructions -->
 
-This is a good starting point if you want to:
 
-- see the dashboard working;
-- understand how the Greenpixie data is used;
-- create a small demonstration for your team;
-- explore the possibilities before committing to a larger integration.
-
-You'll still need a Greenpixie API key, because the processing pipeline retrieves the rate card from Greenpixie.
-
-### Option 2: Use your own AWS data
-
-If you already have an AWS CUR export, you can point the processing pipeline at your own data.
-
-The MVP expects CUR 2.0 exported as CSV with GZIP compression. It processes one billing month at a time.
-
-For larger-scale use, Greenpixie recommends Parquet in its CUR export guidance. This project deliberately uses CSV/GZIP to keep the demonstration infrastructure simple.
-
-See:
-- [Greenpixie's AWS CUR export guide](https://greenpixie.com/docs/guides/cloud-usage-data/aws)
-- [Greenpixie's CUR enrichment guide](https://greenpixie.com/docs/guides/enrich-cur-api)
-
-## 🔑 Get your Greenpixie API key
+### Step 2: 🔑 Get your Greenpixie API key
 
 The processing pipeline calls the Greenpixie API to retrieve the rate card used to enrich the AWS usage data.
 
 You'll need a Greenpixie account and an API key before deploying the processing stack.
 
-- Start with the [Greenpixie website](https://greenpixie.com/).
-- Explore the Greenpixie Data Explorer and its API.
-- Follow the Greenpixie API documentation to create or retrieve an API key.
-
-**API key instructions:** [Add the direct link to the current API-key instructions.]
+Follow Greenpixie's [guide](https://greenpixie.com/docs/guides/getting-started-api#generate-your-api-key) to get your API key.
 
 Keep your API key secret. This application stores it in AWS Secrets Manager and uses it server-side; it is never included in the browser application. If you've cloned this repo, don't commit the API key. 
 
-## 🧰 Run it yourself
+### Step 3: 🌏 Set up your environment
+Before deploying the stack, you'll need to set up some environment variables. Create a `.env` file, with the keys specified in [.env.dev](./infrastructure/.env.dev). You can populate some values straight awa, others you'll need to come back and add once the AWS stacks have been deployed.
 
-### Prerequisites
+_Note: This file should be .gitignored, don't commit it as it contains secrets._
 
-You'll need:
+#### Configure your AWS credentials
+I set this app up using `eu-north-1` AWS region due to it's lower carbon intensity - you can view the AWS region emissions breakdown in the Greenpixie  [region scorecard](https://app.greenpixie.com/grid/region-scorecard) explorer. 
 
-- an AWS account and configured CLI credentials;
-- Node.js and npm;
-- AWS CDK;
-- a Greenpixie API key.
+Set up your AWS profile and log in. 
 
 The examples below use `eu-north-1`. Replace `PROFILE` with your AWS CLI profile, or omit `--profile PROFILE` if you're using your default credentials.
 
-### 1. Install dependencies and bootstrap CDK
+#### Bootstrap the app & install dependencies
 
 ```sh
 cd infrastructure
@@ -128,51 +110,8 @@ npm install
 
 npx cdk bootstrap aws://ACCOUNT_ID/eu-north-1 --profile PROFILE
 ```
-
-### 2. Configure the environment
-
-Copy `.env.dev` to `.env` in the `infrastructure` directory and replace the `YOUR_...` placeholders.
-
-The `.env` file is gitignored and contains environment-specific configuration used by both stacks.
-
-### 3. Deploy the website
-
-```sh
-npm run deploy:site -- --profile PROFILE
-```
-
-The deployment creates the static site and its separate emissions-data bucket.
-
-Retrieve the emissions bucket name:
-
-```sh
-aws cloudformation describe-stacks \
-  --stack-name CarbonVisualiserStack \
-  --region eu-north-1 \
-  --profile PROFILE \
-  --query "Stacks[0].Outputs[?OutputKey=='EmissionsBucketName'].OutputValue | [0]" \
-  --output text
-```
-
-Keep the bucket name handy.
-
-### 4. Configure your data source
-
-**For your own AWS data:** configure AWS Data Export / CUR 2.0 to export CSV with GZIP compression. Set `CUR_DATA_PREFIX` in your environment configuration to the path immediately before:
-
-```text
-/data/BILLING_PERIOD=YYYY-MM/
-```
-
-For example:
-
-```text
-billing/greenpixie-cur2
-```
-
-**For the supplied demo data:** set `IS_DEMO=true` in your environment configuration. You'll upload the sample data to the demo bucket in step 7.
-
-### 5. Store your Greenpixie API key
+From the infrastructure folder, run AWS cdk bootstrap to... reasons. this is a prerequisite to deploying a CDK stack. Make sure to be logged in to the same region where you intend to deploy your stack.
+#### Store your Greenpixie API 
 
 Create a secret in AWS Secrets Manager:
 
@@ -194,14 +133,37 @@ unset GREENPIXIE_API_KEY
 Copy the returned ARN into `GREENPIXIE_SECRET_ARN` in `infrastructure/.env`.
 
 If the secret already exists, update it with `put-secret-value` rather than creating it again.
+### Step 4: 💽 Choose your data source
 
-### 6. Deploy the processing stack
+Choose a source of data, make the data available in S3, and capture that location in S3 in the CUR_BUCKET env variable. 
 
-```sh
-npm run deploy:processing -- --profile PROFILE
+Make some note of the Prefix and what that means too.
+
+
+**For your own AWS data:** configure AWS Data Export / CUR 2.0 to export CSV with GZIP compression. Set `CUR_DATA_PREFIX` in your environment configuration to the path immediately before:
+
+```text
+/data/BILLING_PERIOD=YYYY-MM/
 ```
 
-### 7. Upload the sample data (demo mode only)
+For example:
+
+```text
+billing/greenpixie-cur2
+```
+
+**For the supplied demo data:** set `IS_DEMO=true` in your environment configuration. You'll upload the sample data to the demo bucket in step 7.
+
+
+There are two ways to experiment with the project.  
+
+#### Option 1: Use the supplied demo data
+
+The quickest route. You can deploy the application and run the processing pipeline with sample AWS usage data, without having to configure a real CUR export.
+
+This is a good starting point if you don't have access to real AWS billing data, or you want to play around in the lightest touch way.
+
+Create an S3 bucket (via the CLI or AWS console). Capturethen copy the demo data into it
 
 If you're using the supplied demo data, upload it to the demo bucket created by the processing stack:
 
@@ -215,9 +177,49 @@ Replace the placeholders with the bucket name, CUR prefix and billing period you
 
 The billing period in the S3 path must match the period you ask the Lambda to process.
 
-### 8. Run a processing job
+#### Option 2: Use your own AWS data
+
+If you already have an AWS CUR export, you can point the processing pipeline at your own data. If you have AWS billing permissions you can follow [Greenpixie's AWS CUR export guide](https://greenpixie.com/docs/guides/cloud-usage-data/aws) to set up an export in a format this pipeline will expect. 
+
+The MVP expects CUR 2.0 exported as CSV with GZIP compression. It processes one billing month at a time.
+
+For larger-scale use, Greenpixie recommends Parquet in its CUR export guidance. This project deliberately uses CSV/GZIP to keep the demonstration infrastructure simple.
+
+
+### Step 5: 🚀 Deploy the stacks
+There are two stacks, one for the website that shows the data, the other a processing pipeline. 
+Deploy the site first.
+
+(Optional) Set a domain anme
+You can pick a domain name that you own, generate an ACM certificate, validate that certificate, then set both those values in  env variables. Or for simplicity just use the cloudfront distribution to access your site instead. It is safe to leave those values out of the env variables and the site will still deploy. 
+
+
+```sh
+npm run deploy:site -- --profile PROFILE
+```
+
+The deployment creates the static site and its separate emissions-data bucket.
+
+
+You'll see an emissions bucket name in the output if the deploy was successful.  Put that in your env variable, you'll need it to deploy the processing stack so it knows where to put the generated emissions data
+
+
+
+
+#### Deploy the processing stack
+
+```sh
+npm run deploy:processing -- --profile PROFILE
+```
+
+### Step 6: (Optional) Manually generate emissions data
+AN optional but recommended step. Do a manually lambda invocation if you want to test right away to see if all the plumbing is working together, and get to see your demo site populated with data. If you don't do this, you'll just have to wait until the next time the eventbridge cron runs.
 
 Once the data is in place, manually invoke the processing Lambda for a completed billing period:
+
+You can get PROCESSING_LAMBDA_NAME from...
+
+Note you can only run this for the last completed month, because GPX won't have a complete data set available for the current month. At the same time, you can't run this against periods further in the past as the GPX free tier is limited to the current data, not historic data. 
 
 ```sh
 aws lambda invoke \
@@ -237,28 +239,23 @@ If processing succeeds, the Lambda writes the generated `emissions.json` to the 
 
 The scheduled job runs on the 4th of each month, after Greenpixie's previous-month rate-card refresh. Manual invocation is useful for testing and rerunning a period.
 
-## 📝 A few things to know
+### Step 7: Enjoy your lovely website!
+Check out the live site and see what your cloud emissions look like.  Add some notes about what you could start asking about.  TODO
 
-- **Monthly cadence:** the MVP processes one billing month at a time.
-- **Data format:** it currently supports CSV and CSV/GZIP, not Parquet.
-- **Processing limits:** the Lambda has a 14-minute timeout, 4 GiB memory and a default 64 MiB compressed-input limit.
-- **Emissions trends:** the dashboard doesn't yet distinguish changes in usage from changes in emissions factors.
-- **Historical reproducibility:** the MVP doesn't yet preserve a complete versioned history of source data and rate-card snapshots.
+Have a play, see what you discover, and use it to start a conversation about making cloud sustainability a little more visible. 🌱
 
-These are deliberate boundaries for a small demonstration. See [Architecture and design decisions](docs/architecture.md) for the reasoning, alternatives and possible production evolution.
 
 ## 🌍 A note on the website's own footprint
 
-The repository also includes `site/carbon.txt`, which links to `site/data/site-footprint.json`.
+The demo site was created as a static html site, with minimal JavScript, in an effort to keep the storage and serving footprint light.
 
-This is a separate placeholder for estimating the footprint associated with page views of the visualisation itself. It is not part of the Greenpixie AWS-account emissions data.
+The carbon footprint of the site itself was estimated using [Website Carbon](https://www.websitecarbon.com/), which provides estimated values for the emissions produced by  _viewing_ the website. 
+
 
 ## 📚 Further reading
 
 - [Greenpixie](https://greenpixie.com/)
 - [Greenpixie AWS CUR export guide](https://greenpixie.com/docs/guides/cloud-usage-data/aws)
 - [Greenpixie CUR enrichment guide](https://greenpixie.com/docs/guides/enrich-cur-api)
-- [Greenpixie CloudHealth integration guide](https://greenpixie.com/docs/guides/cloudhealth-integration-aws)
 - [Architecture and design decisions](docs/architecture.md)
 
-Have a play, see what you discover, and use it to start a conversation about making cloud sustainability a little more visible. 🌱
