@@ -33,7 +33,7 @@ export class CarbonProcessingStack extends cdk.Stack {
       runtime: lambda.Runtime.NODEJS_22_X,
       entry: path.resolve(__dirname, "../src/lambdas/process-cur/index.ts"),
       handler: "handler",
-      timeout: cdk.Duration.minutes(14),
+      timeout: cdk.Duration.minutes(30),
       memorySize: 2048,
       reservedConcurrentExecutions: 1,
       bundling: { minify: true, sourceMap: false },

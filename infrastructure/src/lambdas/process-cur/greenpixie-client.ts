@@ -89,6 +89,7 @@ export class GreenpixieClient {
           totalRecordCount: recordCount,
           rateCount: rates.size,
           hasNextPage: Boolean(page.links?.next),
+          nextUrl: page.links?.next,
         }),
       );
       nextUrl = page.links?.next
