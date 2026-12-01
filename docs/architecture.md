@@ -22,7 +22,7 @@ This is enough to demonstrate the integration and explore the resulting data wit
 
 ## Architecture overview
 
-The application is split into two independently deployable AWS CDK stacks. Both default to `eu-north-1`.
+The app is split into two independently deployable AWS CDK stacks. Both default to `eu-north-1`.
 
 ```mermaid
 flowchart LR
@@ -61,7 +61,7 @@ For each billing period, it:
 6. validates the result;
 7. writes a public-safe `data/emissions.json` file to a separate emissions bucket.
 
-EventBridge invokes the Lambda on the 4th of each month, after Greenpixie's previous-month rate-card refresh.
+EventBridge invokes the Lambda on the fourth of each month, after Greenpixie's previous-month rate-card refresh.
 
 The Lambda can also be invoked manually with a period, for example:
 
@@ -69,7 +69,7 @@ The Lambda can also be invoked manually with a period, for example:
 { "gridPeriod": "2026-10" }
 ```
 
-The MVP supports CSV and CSV/GZIP only. It does not use Glue, Athena or Step Functions.
+The MVP supports CSV and CSV/GZIP only. It doesn't use Glue, Athena, or Step Functions.
 
 Current processing boundaries:
 
@@ -103,7 +103,7 @@ The site deployment manages only the site-assets bucket. The processing stack wr
 
 This separation means the browser can retrieve the generated dataset without either S3 bucket being public. The Greenpixie API key remains in Secrets Manager and is only used by the processing Lambda.
 
-## Why a Lambda?
+## Why a lambda?
 
 For this experiment, a single Lambda is the smallest reasonable way to prove the data integration.
 
