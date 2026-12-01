@@ -1,20 +1,55 @@
 # How to run this demo
 
-This guide walks through deploying the demo and generating emissions data using either the supplied demo data or your own AWS Cost and Usage Report (CUR).
+This guide walks through deploying the app and generating emissions data.
 
-The quickest path is to use the supplied demo data. You can switch to your own AWS data if you have access to a suitable CUR export.
+Before you start, make one choice: do you want to process CUR data manually, or have the application process it on a monthly schedule?
+
+- Manual — you provide CUR data for a billing month and invoke the processing Lambda yourself.
+- Scheduled — AWS continuously exports CUR data to S3 and the application processes the previous month automatically.
+
+The rest of the setup is the same for both paths. Where a step differs, the guide will tell you what to do.
+
+> A note about the Greenpixie free tier: The API currently only exposes AmazonEC2 data as part of the free tier. If your CUR doesn't include EC2 usage, or EC2 makes up only a small part of your usage, your dashboard may contain little data.
+
+There are three options:
+
+### Manual
+
+Use the supplied demo CUR data (or your own CUR export), and generate emissions once, manually.
+
+This is the easiest way to try the application without setting up recurring exports or scheduled processing.
+
+### Scheduled
+
+Use your own recurring CUR export and enable the monthly processing schedule.
+
+This gives you an ongoing view of emissions as new billing periods become available.
 
 ### Overview
 
 Want see what you'll be doing? Here's the journey:
 
 1. [Fork the repo](#step-1--fork-the-repo) -> get the project onto your machine.
-1. [Choose your data source](#step-2--choose-your-data-source) -> use the supplied demo data or configure your own AWS CUR export.
+1. [Choose the data processing mode](#step-2--choose-your-processing-mode) -> upload one month yourself or configure a recurring AWS CUR export.
 1. [Get a Greenpixie API key](#step-3--get-your-greenpixie-api-key) -> you'll need this to retrieve emissions data.
 1. [Configure your environment](#configure-your-environment) -> set up your AWS credentials and project configuration.
 1. [Deploy the stacks](#step-6--deploy-the-application) -> get the website and processing pipeline running.
-1. [Generate some data](#step-8--generate-emissions-data) -> manually trigger the pipeline for a billing period to generate emissions data.
+1. [Generate some data](#step-8--generate-emissions-data) -> manually trigger one-off processing or let the monthly schedule process recurring CUR data.
 1. [Explore your dashboard](#step-9--open-the-dashboard) -> check out the live site and see what your cloud emissions look like.
+
+```mermaid
+flowchart TD
+  A["Create or choose an S3 bucket"] --> B{"Choose CUR data source"}
+  B -->|Use your own CUR| C["Upload the previous completed UTC month's CUR data"]
+  B -->|Use supplied sample| C
+  C --> D["Set ENABLE_MONTHLY_SCHEDULE=false"]
+  D --> E["Invoke the Lambda manually"]
+  B -->|Configure monthly export| F["Configure monthly delivery to the S3 bucket"]
+  F --> G["Set ENABLE_MONTHLY_SCHEDULE=true"]
+  G --> H["Lambda runs on the 4th and processes the previous month"]
+  E --> I["Dashboard reads emissions and displays data as a chart"]
+  H --> I
+```
 
 ## Before you start
 
@@ -34,8 +69,6 @@ The examples in this guide use the `eu-north-1` AWS region and an AWS CLI profil
 
 ## Step 1: 🍴 Fork the repo
 
-### What you're doing
-
 You'll create your own copy of the repository and clone it locally.
 
 ### Do this
@@ -53,48 +86,51 @@ You can see the project files locally, including the `infrastructure` directory.
 
 ---
 
-## Step 2: 🌏 Choose your data source
+## Step 2: 🌏 Choose your processing mode
 
-### What you're doing
+Choose how CUR data will get into the application. You can manually upload and then  run the processing Lambda yourself, or configure a scheduled CUR export and run the processing using a monthly Cron.
 
-The processing pipeline needs AWS usage data to enrich with Greenpixie's emissions factors.
+### Manual processing
 
-You have two options:
+Choose this if you want to try the application with a single billing month.
 
-1. **Use the supplied demo data** — recommended if you're trying the project for the first time.
-2. **Use your own AWS CUR data** — useful if you want to see your own cloud emissions.
+**Do this:**
 
-Make this choice before configuring the environment because it determines which S3 data source the processing pipeline will use.
-
-### Option A: Use the supplied demo data
-
-The demo data is a sample AWS CUR file supplied with this repository.
-
-Set:
+1. Create a new S3 bucket, or choose an existing bucket where you can store the CUR data.
+1. Set `CUR_BUCKET_NAME` in the env variables to be the name of that bucket
+3. Upload CUR data to that bucket, either your own or the supplied demo data. Make note of the destination path, it must match the following example:
+4. Set:
 
 ```text
-IS_DEMO=true
+ENABLE_MONTHLY_SCHEDULE=false
 ```
 
-You will upload the sample data to an S3 bucket after the processing stack has been deployed.
+You will manually invoke the processing Lambda later in the guide.
 
-### Option B: Use your own AWS data
+### Scheduled processing
 
-The MVP expects **AWS CUR 2.0 exported as CSV with GZIP compression**.
+Choose this if you want the application to process new billing periods automatically.
 
-If you already have a suitable CUR export, you can use it directly.
+**Do this:**
 
-If you need to create one, follow Greenpixie's [AWS CUR export guide](https://greenpixie.com/docs/guides/cloud-usage-data/aws).
-
-Set `IS_DEMO=false` and identify:
-
-- the S3 bucket containing your CUR data
-- the prefix immediately before the billing-period directory
-
-The processing pipeline expects the data to follow this structure:
+1. Follow Greenpixie's [AWS CUR export guide](https://greenpixie.com/docs/guides/cloud-usage-data/aws) to configure an ongoing AWS CUR 2.0 export to S3.
+2. Set `CUR_BUCKET_NAME` and `CUR_DATA_PREFIX` to match the export destination config you selected.
+3. Set:
 
 ```text
-s3://<CUR_BUCKET>/<CUR_DATA_PREFIX>/data/BILLING_PERIOD=YYYY-MM/
+ENABLE_MONTHLY_SCHEDULE=true
+```
+
+The processing Lambda runs on the **4th of each month** and processes the previous UTC calendar month. The CUR export therefore needs to have delivered that month's data before the scheduled run.
+
+### CUR data expectations
+
+Regardless of which mode you choose, the application expects **AWS CUR 2.0 as CSV with GZIP compression**.
+
+The expected S3 path is:
+
+```text
+s3://<CUR_BUCKET_NAME>/<CUR_DATA_PREFIX>/data/BILLING_PERIOD=YYYY-MM/
 ```
 
 For example:
@@ -103,30 +139,29 @@ For example:
 s3://my-cur-bucket/billing/greenpixie-cur2/data/BILLING_PERIOD=2026-10/
 ```
 
-So in this example:
+Configure these values in `infrastructure/.env`:
 
 ```text
-CUR_BUCKET=my-cur-bucket
+CUR_BUCKET_NAME=my-cur-bucket
 CUR_DATA_PREFIX=billing/greenpixie-cur2
 ```
 
+For **manual processing**, you'll upload the files for the billing month you want to process to this location.
+
+
+
 ### You'll know you've got this right when
 
-You can describe the S3 location of the data as:
+You have:
+<!-- todo these aren't correct -->
 
-```text
-s3://<CUR_BUCKET>/<CUR_DATA_PREFIX>/data/BILLING_PERIOD=YYYY-MM/
-```
-
-and you know which billing period you intend to process.
-
-> **Important:** The MVP processes one billing month at a time. All files for that billing period need to be available under the expected prefix.
+- an S3 bucket containing your CUR data if you're using **manual processing**, or
+- a recurring AWS CUR export configured to deliver data to S3 if you're using **scheduled processing**; and
+- `ENABLE_MONTHLY_SCHEDULE` set to match your chosen processing mode.
 
 ---
 
 ## Step 3: 🔑 Get your Greenpixie API key
-
-### What you're doing
 
 The processing pipeline calls the Greenpixie API to retrieve the rate card used to enrich the AWS usage data.
 
@@ -145,8 +180,6 @@ The next step stores it in AWS Secrets Manager so that the processing Lambda can
 <a id="configure-your-environment"></a>
 
 ## Step 4: ⚙️ Configure your environment
-
-### What you're doing
 
 You'll create the local environment configuration used by the CDK stacks.
 
@@ -183,19 +216,11 @@ From the infrastructure directory:
 ```sh
 cd infrastructure
 npm install
-```
-
-### You'll know it worked when
-
 `npm install` completes successfully and the project's dependencies are available.
 
 ### 5.2 Bootstrap AWS CDK
 
 CDK bootstrap creates the AWS resources needed for CDK deployments in your target environment.
-
-Run:
-
-```sh
 npx cdk bootstrap aws://ACCOUNT_ID/eu-north-1 --profile PROFILE
 ```
 
@@ -293,33 +318,47 @@ Make a note of the Lambda function name. You'll need it when manually triggering
 
 ## Step 7: 📦 Make your data available
 
-The exact action here depends on the data source you chose in Step 2.
+For options 1a and 1b, manually upload the files for the previous completed UTC billing month to the configured CUR bucket. The Lambda processes the previous month; it does not use a requested billing period from the invocation payload.
 
-### If you're using the supplied demo data
+### For option 1a: your own CUR files
 
-The processing stack creates the S3 bucket used for the demo data.
+Upload all files for the month you intend to process to:
+
+```text
+s3://<CUR_BUCKET_NAME>/<CUR_DATA_PREFIX>/data/BILLING_PERIOD=<YYYY-MM>/
+```
+
+For example, use the AWS CLI to upload a local directory of CUR files:
+
+```sh
+aws s3 sync <LOCAL_CUR_DIRECTORY> \
+  "s3://<CUR_BUCKET_NAME>/<CUR_DATA_PREFIX>/data/BILLING_PERIOD=<YYYY-MM>/" \
+  --region eu-north-1
+```
+
+### For option 1b: the supplied demo data
 
 Upload the supplied sample file:
 
 ```sh
-aws s3 cp ../dummy-data/sample_aws_usage_data.csv.gz \
-  "s3://<DEMO_BUCKET_NAME>/<CUR_DATA_PREFIX>/data/BILLING_PERIOD=<YYYY-MM>/sample_aws_usage_data.csv.gz" \
+aws s3 cp ../demo-data/sample_aws_usage_data.csv.gz \
+  "s3://<CUR_BUCKET_NAME>/<CUR_DATA_PREFIX>/data/BILLING_PERIOD=<YYYY-MM>/sample_aws_usage_data.csv.gz" \
   --region eu-north-1
 ```
 
 Replace:
 
-- `<DEMO_BUCKET_NAME>` with your demo bucket
+- `<CUR_BUCKET_NAME>` with the bucket configured in `infrastructure/.env`
 - `<CUR_DATA_PREFIX>` with your configured prefix
-- `<YYYY-MM>` with the billing period you want to process
+- `<YYYY-MM>` with the previous completed UTC billing month
 
 For example:
 
 ```text
-s3://my-demo-bucket/billing/greenpixie-cur2/data/BILLING_PERIOD=2026-10/
+s3://my-cur-bucket/billing/greenpixie-cur2/data/BILLING_PERIOD=2026-10/
 ```
 
-### If you're using your own CUR
+### For option 2: recurring CUR export
 
 Make sure the CUR files for the billing period you're going to process are available at:
 
@@ -329,19 +368,17 @@ s3://<CUR_BUCKET>/<CUR_DATA_PREFIX>/data/BILLING_PERIOD=YYYY-MM/
 
 ### You'll know it worked when
 
-You can see the expected CUR file or files in the S3 location for the billing period you want to process.
+You can see the expected CUR file or files in the S3 location for the previous completed UTC billing month.
 
-> **Important:** The billing period in the S3 path must match the period you pass to the processing Lambda.
+> **Important:** The Lambda processes the previous UTC calendar month. The `BILLING_PERIOD` directory must match that month.
 
 ---
 
 ## Step 8: 🧪 Generate emissions data
 
-### What you're doing
+For one-off uploads (options 1a and 1b), manually invoke the processing Lambda after uploading the previous completed UTC month. For a recurring CUR export, the monthly schedule invokes it automatically when `ENABLE_MONTHLY_SCHEDULE=true`.
 
-You'll manually invoke the processing Lambda for a completed billing period.
-
-Normally, the Lambda runs automatically on the 4th of each month. Manual invocation lets you test the whole pipeline immediately instead of waiting for the scheduled run.
+The Lambda selects the previous UTC calendar month automatically.
 
 ### Before you start
 
@@ -351,7 +388,7 @@ The current month does not have a complete dataset available, and older historic
 
 ### Do this
 
-Invoke the Lambda with the billing period you want to process:
+Invoke the Lambda for the previous completed UTC month:
 
 ```sh
 aws lambda invoke \
@@ -359,7 +396,6 @@ aws lambda invoke \
   --region eu-north-1 \
   --profile PROFILE \
   --cli-binary-format raw-in-base64-out \
-  --payload '{"gridPeriod":"YYYY-MM"}' \
   /tmp/carbon-processing-result.json
 ```
 
@@ -371,7 +407,7 @@ cat /tmp/carbon-processing-result.json
 
 Replace `<PROCESSING_LAMBDA_NAME>` with the Lambda function created in Step 6.
 
-Replace `YYYY-MM` with the billing period represented by your S3 data.
+Make sure your S3 data is under the `BILLING_PERIOD` directory for the previous completed UTC month.
 
 ### You'll know it worked when
 
@@ -384,18 +420,15 @@ The website retrieves this file through CloudFront.
 Check these things in order:
 
 1. **Is the CUR data in the expected S3 location?**
-2. **Does the S3 billing period match `gridPeriod`?**
-3. **Did the Lambda invocation complete successfully?**
-4. **Does `emissions.json` exist in the emissions-data bucket?**
-5. **Is the website pointing at the same emissions-data bucket created during the site deployment?**
+2. **Did the Lambda invocation complete successfully?**
+3. **Does `emissions.json` exist in the emissions-data bucket?**
+4. **Is the website pointing at the same emissions-data bucket created during the site deployment?**
 
 The Lambda logs in CloudWatch are the next place to look if the invocation itself fails.
 
 ---
 
 ## Step 9: 🌱 Open the dashboard
-
-### What you're doing
 
 You're viewing the emissions data generated by the processing pipeline.
 
@@ -432,7 +465,7 @@ This project visualises the trend but does not attempt to attribute changes betw
 
 ## What happens after deployment?
 
-Once deployed, the processing Lambda is scheduled to run monthly.
+When `ENABLE_MONTHLY_SCHEDULE=true`, the processing Lambda is scheduled to run monthly. With it set to `false`, there is no scheduled rule and processing must be invoked manually.
 
 The scheduled job runs on the **4th of each month**, after Greenpixie's previous-month rate-card refresh.
 
@@ -466,10 +499,10 @@ Check that:
 
 Check that:
 
-- `CUR_BUCKET` is the correct S3 bucket
+- `CUR_BUCKET_NAME` is the correct S3 bucket
 - `CUR_DATA_PREFIX` is correct
 - the files are under `/data/BILLING_PERIOD=YYYY-MM/`
-- the billing period matches the `gridPeriod` passed to Lambda
+- the `BILLING_PERIOD` directory matches the previous UTC calendar month
 
 ### The processing Lambda cannot access Greenpixie
 

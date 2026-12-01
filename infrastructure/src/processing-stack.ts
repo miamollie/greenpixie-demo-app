@@ -5,7 +5,6 @@ import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as nodejs from "aws-cdk-lib/aws-lambda-nodejs";
-import * as s3 from "aws-cdk-lib/aws-s3";
 import { Construct } from "constructs";
 
 export interface CarbonProcessingStackProps extends cdk.StackProps {
@@ -14,7 +13,7 @@ export interface CarbonProcessingStackProps extends cdk.StackProps {
   curDataPrefix: string;
   maxCurBytes: string;
   greenpixieSecretArn: string;
-  isDemo?: boolean;
+  enableMonthlySchedule: boolean;
 }
 
 export class CarbonProcessingStack extends cdk.Stack {
@@ -27,15 +26,8 @@ export class CarbonProcessingStack extends cdk.Stack {
       curDataPrefix,
       maxCurBytes,
       greenpixieSecretArn,
-      isDemo = false,
+      enableMonthlySchedule,
     } = props;
-
-    const demoDataBucket = new s3.Bucket(this, "DemoDataBucket", {
-      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
-      encryption: s3.BucketEncryption.S3_MANAGED,
-      enforceSSL: true,
-      versioned: true,
-    });
 
     const processor = new nodejs.NodejsFunction(this, "ProcessCurAndPublish", {
       runtime: lambda.Runtime.NODEJS_22_X,
@@ -49,30 +41,24 @@ export class CarbonProcessingStack extends cdk.Stack {
         CUR_BUCKET: curBucketName,
         CUR_PREFIX: curDataPrefix,
         MAX_CUR_BYTES: maxCurBytes,
-        DEMO_CUR_BUCKET: demoDataBucket.bucketName,
-        IS_DEMO: String(isDemo),
         EMISSIONS_BUCKET: emissionsBucketName,
         GREENPIXIE_SECRET_ARN: greenpixieSecretArn,
       },
     });
 
-    if (isDemo) {
-      demoDataBucket.grantRead(processor);
-    } else {
-      const curArn = `arn:${this.partition}:s3:::${curBucketName}`;
-      processor.addToRolePolicy(
-        new iam.PolicyStatement({
-          actions: ["s3:GetBucketLocation", "s3:ListBucket"],
-          resources: [curArn],
-        }),
-      );
-      processor.addToRolePolicy(
-        new iam.PolicyStatement({
-          actions: ["s3:GetObject"],
-          resources: [`${curArn}/${curDataPrefix}/data/BILLING_PERIOD=*/*`],
-        }),
-      );
-    }
+    const curArn = `arn:${this.partition}:s3:::${curBucketName}`;
+    processor.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetBucketLocation", "s3:ListBucket"],
+        resources: [curArn],
+      }),
+    );
+    processor.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject"],
+        resources: [`${curArn}/${curDataPrefix}/data/BILLING_PERIOD=*/*`],
+      }),
+    );
 
     processor.addToRolePolicy(
       new iam.PolicyStatement({
@@ -90,18 +76,17 @@ export class CarbonProcessingStack extends cdk.Stack {
       }),
     );
 
-    new events.Rule(this, "MonthlyProcessingSchedule", {
-      description:
-        "Process the previous month after Greenpixie's monthly rate-card refresh.",
-      schedule: events.Schedule.cron({ minute: "0", hour: "8", day: "4" }),
-      targets: [new targets.LambdaFunction(processor)],
-    });
+    if (enableMonthlySchedule) {
+      new events.Rule(this, "MonthlyProcessingSchedule", {
+        description:
+          "Process the previous month after Greenpixie's monthly rate-card refresh.",
+        schedule: events.Schedule.cron({ minute: "0", hour: "8", day: "4" }),
+        targets: [new targets.LambdaFunction(processor)],
+      });
+    }
 
     new cdk.CfnOutput(this, "ProcessingLambdaName", {
       value: processor.functionName,
-    });
-    new cdk.CfnOutput(this, "DemoDataBucketName", {
-      value: demoDataBucket.bucketName,
     });
   }
 }

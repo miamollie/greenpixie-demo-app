@@ -44,6 +44,6 @@ if (
     curDataPrefix: requireEnv("CUR_DATA_PREFIX"),
     maxCurBytes: process.env.CUR_MAX_BYTES ?? "67108864",
     greenpixieSecretArn: requireEnv("GREENPIXIE_SECRET_ARN"),
-    isDemo: process.env.IS_DEMO === "true",
+    enableMonthlySchedule: process.env.ENABLE_MONTHLY_SCHEDULE === "true",
   });
 }

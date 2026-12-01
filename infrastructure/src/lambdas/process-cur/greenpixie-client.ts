@@ -5,7 +5,7 @@ import {
 import { setTimeout as delay } from "node:timers/promises";
 import { joinKey } from "./emissions";
 
-const MIN_REQUEST_INTERVAL_MS = 2_000;
+const MIN_REQUEST_INTERVAL_MS = 1_050;
 
 interface RateCardRecord {
   rate_code?: string;

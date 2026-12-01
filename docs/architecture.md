@@ -28,8 +28,9 @@ The app is split into two independently deployable AWS CDK stacks. Both default 
 flowchart LR
 
   subgraph Processing[CarbonProcessingStack]
-    Schedule[EventBridge monthly schedule] --> Processor[Processing Lambda]
-    DemoCUR[(Demo CUR S3 bucket)] -. IS_DEMO true .-> Processor
+    Schedule[Optional EventBridge monthly schedule] -. when enabled .-> Processor[Processing Lambda]
+    Manual[Manual invocation] --> Processor
+    CUR[(Configured CUR S3 bucket)] --> Processor
   end
 
   subgraph Visualisation[CarbonVisualiserStack]
@@ -40,7 +41,6 @@ flowchart LR
     Headers[Security headers policy] -. applied to .-> CloudFront
   end
 
-  CUR[(Configured CUR S3 bucket)] -->|IS_DEMO false| Processor
   Secret[Secrets Manager] -->|API key| Processor
   Processor -->|Fetch rate card| Greenpixie[Greenpixie API]
   Processor -->|Write emissions.json| EmissionsBucket
@@ -49,9 +49,9 @@ flowchart LR
 
 ### `CarbonProcessingStack`
 
-The MVP is a bounded ETL pipeline implemented as a scheduled TypeScript Lambda.
+The MVP is a bounded ETL pipeline implemented as a TypeScript Lambda. It reads from the single CUR bucket and prefix configured through `CUR_BUCKET_NAME` and `CUR_DATA_PREFIX`, whether that bucket contains manually uploaded files or a recurring AWS CUR export. The input bucket is selected and managed outside the processing stack.
 
-For each billing period, it:
+Each invocation processes the previous UTC calendar month. It:
 
 1. reads AWS CUR CSV/GZIP files from S3;
 2. retrieves the Greenpixie rate card;
@@ -61,13 +61,9 @@ For each billing period, it:
 6. validates the result;
 7. writes a public-safe `data/emissions.json` file to a separate emissions bucket.
 
-EventBridge invokes the Lambda on the fourth of each month, after Greenpixie's previous-month rate-card refresh.
+When `ENABLE_MONTHLY_SCHEDULE=true`, EventBridge invokes the Lambda at 08:00 UTC on the fourth of each month, after Greenpixie's previous-month rate-card refresh. The schedule is not created when this setting is false.
 
-The Lambda can also be invoked manually with a period, for example:
-
-```json
-{ "gridPeriod": "2026-10" }
-```
+The Lambda can also be invoked manually. Manual and scheduled invocations both process the previous UTC calendar month; the invocation does not accept a billing period override.
 
 The MVP supports CSV and CSV/GZIP only. It doesn't use Glue, Athena, or Step Functions.
 
@@ -76,7 +72,7 @@ Current processing boundaries:
 | Setting                                 |             Value |
 | --------------------------------------- | ----------------: |
 | Lambda timeout                          |        14 minutes |
-| Lambda memory                           |             4 GiB |
+| Lambda memory                           |             2 GiB |
 | Default combined compressed-input limit |            64 MiB |
 | Processing unit                         | One billing month |
 
@@ -248,9 +244,9 @@ The visualisation should therefore be read as a trend, not as an explanation of 
 
 ### Monthly processing and changing data
 
-The current processing schedule runs on the 4th of each month, after Greenpixie's previous-month rate-card refresh.
+When enabled, the processing schedule runs on the 4th of each month, after Greenpixie's previous-month rate-card refresh. One-off manual-upload setups leave the schedule disabled and invoke the Lambda manually for the previous UTC calendar month.
 
-This gives the application a predictable monthly processing cadence. It also means the dashboard does not currently explore finer-grained changes in carbon intensity, such as differences between running workloads at different times of day.
+For scheduled processing to succeed, the CUR export must have delivered the previous month by then. The monthly cadence also means the dashboard does not currently explore finer-grained changes in carbon intensity, such as differences between running workloads at different times of day.
 
 That would be a useful area to investigate in a more detailed implementation.
 
@@ -268,7 +264,7 @@ A production pipeline would benefit from more comprehensive data-quality reporti
 | ------------- | -------------------- | -------------------------------------------------- | ------------------------------------------------------- |
 | Processing    | TypeScript Lambda    | Minimal infrastructure for a small monthly dataset | Input size or runtime exceeds the defined boundary      |
 | Data query    | In-memory CSV join   | Simple to implement and reproduce                  | Larger datasets or more complex transformations         |
-| Orchestration | EventBridge schedule | One predictable monthly job                        | Multiple dependent or long-running stages               |
+| Orchestration | Optional EventBridge schedule or manual invocation | Simple monthly processing when recurring CUR delivery is enabled | Multiple dependent or long-running stages               |
 | Storage       | S3                   | Simple, low-cost object storage                    | More advanced data lifecycle or analytical requirements |
 | Presentation  | Static site + uPlot  | One lightweight public chart                       | More complex dashboards, filtering or alerting          |
 | Delivery      | CloudFront           | HTTPS delivery without public S3 buckets           | Additional access-control or distribution needs         |

@@ -11,14 +11,10 @@ function previousMonth(): string {
   return date.toISOString().slice(0, 7);
 }
 
-const curBucket =
-  process.env.IS_DEMO === "true"
-    ? process.env.DEMO_CUR_BUCKET!
-    : process.env.CUR_BUCKET!;
 const s3 = new S3Client({ region: process.env.AWS_REGION });
 const curClient = new CurClient(
   s3,
-  curBucket,
+  process.env.CUR_BUCKET!,
   process.env.CUR_PREFIX ?? "",
   Number(process.env.MAX_CUR_BYTES ?? 67_108_864),
 );
@@ -31,7 +27,9 @@ const emissions = new Emissions(s3, process.env.EMISSIONS_BUCKET!);
 export async function handler() {
   const period = previousMonth();
   if (!/^\d{4}-\d{2}$/.test(period))
-    throw new Error("gridPeriod must use YYYY-MM format");
+    throw new Error(
+      "Unable to derive the previous billing period in YYYY-MM format",
+    );
 
   const [objects, { rates, version }] = await Promise.all([
     curClient.listCURObjects(period),
