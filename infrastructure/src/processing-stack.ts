@@ -1,10 +1,8 @@
 import * as path from "node:path";
 import * as cdk from "aws-cdk-lib";
-import * as events from "aws-cdk-lib/aws-events";
-import * as targets from "aws-cdk-lib/aws-events-targets";
+import * as glue from "aws-cdk-lib/aws-glue";
 import * as iam from "aws-cdk-lib/aws-iam";
-import * as lambda from "aws-cdk-lib/aws-lambda";
-import * as nodejs from "aws-cdk-lib/aws-lambda-nodejs";
+import * as s3assets from "aws-cdk-lib/aws-s3-assets";
 import { Construct } from "constructs";
 
 export interface CarbonProcessingStackProps extends cdk.StackProps {
@@ -15,6 +13,8 @@ export interface CarbonProcessingStackProps extends cdk.StackProps {
   greenpixieSecretArn: string;
   enableMonthlySchedule: boolean;
 }
+
+const RATE_CARD_PREFIX = "data/greenpixie/rate-cards";
 
 export class CarbonProcessingStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: CarbonProcessingStackProps) {
@@ -29,64 +29,179 @@ export class CarbonProcessingStack extends cdk.Stack {
       enableMonthlySchedule,
     } = props;
 
-    const processor = new nodejs.NodejsFunction(this, "ProcessCurAndPublish", {
-      runtime: lambda.Runtime.NODEJS_22_X,
-      entry: path.resolve(__dirname, "../src/lambdas/process-cur/index.ts"),
-      handler: "handler",
-      timeout: cdk.Duration.minutes(30),
-      memorySize: 2048,
-      reservedConcurrentExecutions: 1,
-      bundling: { minify: true, sourceMap: false },
-      environment: {
-        CUR_BUCKET: curBucketName,
-        CUR_PREFIX: curDataPrefix,
-        MAX_CUR_BYTES: maxCurBytes,
-        EMISSIONS_BUCKET: emissionsBucketName,
-        GREENPIXIE_SECRET_ARN: greenpixieSecretArn,
-      },
+    const snapshotScript = new s3assets.Asset(this, "RateCardSnapshotScript", {
+      path: path.resolve(__dirname, "../src/glue/extract_rate_card.py"),
+    });
+    const transformScript = new s3assets.Asset(this, "TransformScript", {
+      path: path.resolve(__dirname, "../src/glue/transform_glue.py"),
     });
 
-    const curArn = `arn:${this.partition}:s3:::${curBucketName}`;
-    processor.addToRolePolicy(
-      new iam.PolicyStatement({
-        actions: ["s3:GetBucketLocation", "s3:ListBucket"],
-        resources: [curArn],
-      }),
-    );
-    processor.addToRolePolicy(
-      new iam.PolicyStatement({
-        actions: ["s3:GetObject"],
-        resources: [`${curArn}/${curDataPrefix}/data/BILLING_PERIOD=*/*`],
-      }),
-    );
-
-    processor.addToRolePolicy(
+    const snapshotRole = this.createGlueRole("RateCardSnapshotRole");
+    snapshotScript.grantRead(snapshotRole);
+    snapshotRole.addToPolicy(
       new iam.PolicyStatement({
         actions: ["secretsmanager:GetSecretValue"],
         resources: [greenpixieSecretArn],
       }),
     );
-
-    processor.addToRolePolicy(
+    snapshotRole.addToPolicy(
       new iam.PolicyStatement({
-        actions: ["s3:GetObject", "s3:PutObject"],
+        actions: ["s3:PutObject"],
         resources: [
-          `arn:${this.partition}:s3:::${emissionsBucketName}/data/emissions.json`,
+          `arn:${this.partition}:s3:::${emissionsBucketName}/${RATE_CARD_PREFIX}/*`,
         ],
       }),
     );
 
+    const transformRole = this.createGlueRole("TransformRole");
+    transformScript.grantRead(transformRole);
+    const curArn = `arn:${this.partition}:s3:::${curBucketName}`;
+    transformRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetBucketLocation", "s3:ListBucket"],
+        resources: [curArn],
+      }),
+    );
+    transformRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject"],
+        resources: [`${curArn}/${curDataPrefix}/data/BILLING_PERIOD=*/*`],
+      }),
+    );
+    const emissionsArn = `arn:${this.partition}:s3:::${emissionsBucketName}`;
+    transformRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:ListBucket"],
+        resources: [emissionsArn],
+        conditions: {
+          StringLike: { "s3:prefix": [`${RATE_CARD_PREFIX}/*`] },
+        },
+      }),
+    );
+    transformRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject"],
+        resources: [
+          `${emissionsArn}/${RATE_CARD_PREFIX}/*`,
+          `${emissionsArn}/data/emissions.json`,
+        ],
+      }),
+    );
+    transformRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:PutObject"],
+        resources: [`${emissionsArn}/data/emissions.json`],
+      }),
+    );
+
+    const workflow = new glue.CfnWorkflow(this, "MonthlyProcessingWorkflow", {
+      name: `${this.stackName}-monthly-processing`,
+      description:
+        "Snapshot the Greenpixie rate card, then join it with monthly CUR data.",
+      maxConcurrentRuns: 1,
+    });
+
+    const snapshotJob = new glue.CfnJob(this, "SnapshotGreenpixieRateCard", {
+      name: `${this.stackName}-snapshot-greenpixie-rate-card`,
+      role: snapshotRole.roleArn,
+      command: {
+        name: "pythonshell",
+        pythonVersion: "3.9",
+        scriptLocation: snapshotScript.s3ObjectUrl,
+      },
+      glueVersion: "3.0",
+      maxCapacity: 0.0625,
+      timeout: 30,
+      maxRetries: 1,
+      defaultArguments: {
+        "--job-language": "python",
+        "--GREENPIXIE_SECRET_ARN": greenpixieSecretArn,
+        "--RATE_CARD_BUCKET": emissionsBucketName,
+        "--RATE_CARD_PREFIX": RATE_CARD_PREFIX,
+      },
+    });
+
+    const transformJob = new glue.CfnJob(this, "TransformCurAndPublish", {
+      name: `${this.stackName}-transform-cur-and-publish`,
+      role: transformRole.roleArn,
+      command: {
+        name: "glueetl",
+        scriptLocation: transformScript.s3ObjectUrl,
+      },
+      glueVersion: "6.0",
+      workerType: "G.1X",
+      numberOfWorkers: 2,
+      timeout: 30,
+      maxRetries: 1,
+      defaultArguments: {
+        "--job-language": "python",
+        "--CUR_BUCKET": curBucketName,
+        "--CUR_PREFIX": curDataPrefix,
+        "--MAX_CUR_BYTES": maxCurBytes,
+        "--EMISSIONS_BUCKET": emissionsBucketName,
+        "--RATE_CARD_PREFIX": RATE_CARD_PREFIX,
+      },
+    });
+
+    new glue.CfnTrigger(this, "StartSnapshotManually", {
+      name: `${this.stackName}-start-processing`,
+      type: "ON_DEMAND",
+      workflowName: workflow.ref,
+      actions: [{ jobName: snapshotJob.ref }],
+    });
+
     if (enableMonthlySchedule) {
-      new events.Rule(this, "MonthlyProcessingSchedule", {
+      new glue.CfnTrigger(this, "MonthlyProcessingSchedule", {
+        name: `${this.stackName}-monthly-schedule`,
+        type: "SCHEDULED",
+        schedule: "cron(0 8 4 * ? *)",
+        startOnCreation: true,
+        workflowName: workflow.ref,
         description:
-          "Process the previous month after Greenpixie's monthly rate-card refresh.",
-        schedule: events.Schedule.cron({ minute: "0", hour: "8", day: "4" }),
-        targets: [new targets.LambdaFunction(processor)],
+          "Snapshot Greenpixie's rate card and process the previous CUR month.",
+        actions: [{ jobName: snapshotJob.ref }],
       });
     }
 
-    new cdk.CfnOutput(this, "ProcessingLambdaName", {
-      value: processor.functionName,
+    new glue.CfnTrigger(this, "TransformAfterSnapshot", {
+      name: `${this.stackName}-transform-after-snapshot`,
+      type: "CONDITIONAL",
+      startOnCreation: true,
+      workflowName: workflow.ref,
+      predicate: {
+        conditions: [
+          {
+            jobName: snapshotJob.ref,
+            state: "SUCCEEDED",
+            logicalOperator: "EQUALS",
+          },
+        ],
+      },
+      actions: [{ jobName: transformJob.ref }],
+    });
+
+    new cdk.CfnOutput(this, "ProcessingWorkflowName", {
+      value: workflow.ref,
+    });
+    new cdk.CfnOutput(this, "ProcessingStartTriggerName", {
+      value: `${this.stackName}-start-processing`,
+    });
+    new cdk.CfnOutput(this, "RateCardSnapshotJobName", {
+      value: snapshotJob.ref,
+    });
+    new cdk.CfnOutput(this, "TransformJobName", {
+      value: transformJob.ref,
+    });
+  }
+
+  private createGlueRole(id: string): iam.Role {
+    return new iam.Role(this, id, {
+      assumedBy: new iam.ServicePrincipal("glue.amazonaws.com"),
+      managedPolicies: [
+        iam.ManagedPolicy.fromAwsManagedPolicyName(
+          "service-role/AWSGlueServiceRole",
+        ),
+      ],
     });
   }
 }

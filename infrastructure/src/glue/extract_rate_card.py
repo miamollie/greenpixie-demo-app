@@ -1,0 +1,208 @@
+import json
+import math
+import sys
+import time
+from datetime import datetime, timezone
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urljoin, urlparse
+from urllib.request import Request, urlopen
+
+
+API_ROOT = "https://api.greenpixie.com"
+API_INTERVAL_SECONDS = 1.05
+MAX_API_RETRIES = 5
+
+
+def previous_month(now=None):
+    current = now or datetime.now(timezone.utc)
+    year = current.year if current.month > 1 else current.year - 1
+    month = current.month - 1 if current.month > 1 else 12
+    return "%04d-%02d" % (year, month)
+
+
+def normalize_rate_records(records):
+    normalized = []
+    seen = set()
+    versions = set()
+    for record in records:
+        values = record.asDict(recursive=True) if hasattr(record, "asDict") else record
+        rate_code = str(values.get("rate_code") or "").strip()
+        pricing_unit = str(values.get("pricing_unit") or "").strip()
+        if not rate_code or not pricing_unit:
+            continue
+        key = (rate_code, pricing_unit)
+        if key in seen:
+            raise ValueError("Duplicate Greenpixie rate card key: %s/%s" % key)
+        seen.add(key)
+        factor = values.get("total_tonnes_co2e_per_pricing_unit")
+        try:
+            factor_number = float(factor) if factor is not None else None
+        except (TypeError, ValueError):
+            factor_number = None
+        if factor_number is not None and not math.isfinite(factor_number):
+            factor_number = None
+        version = values.get("version")
+        if version:
+            versions.add(str(version))
+        normalized.append({
+            "rate_code": rate_code,
+            "pricing_unit": pricing_unit,
+            "total_tonnes_co2e_per_pricing_unit": (
+                str(factor_number) if factor_number is not None else None
+            ),
+        })
+    if not normalized:
+        raise ValueError("Greenpixie returned no rate-code rows")
+    if len(versions) > 1:
+        raise ValueError("Greenpixie rate-card pages returned mixed versions")
+    return normalized, next(iter(versions), "unknown")
+
+
+def page_records(page):
+    columns = page.get("columns") or []
+    records = []
+    for row in page.get("records") or []:
+        if isinstance(row, dict):
+            record = row.copy()
+        elif isinstance(row, list):
+            record = dict(zip(columns, row))
+        else:
+            continue
+        if page.get("version") and not record.get("version"):
+            record["version"] = page["version"]
+        records.append(record)
+    return records
+
+
+def read_api_key(secrets_client, secret_arn):
+    result = secrets_client.get_secret_value(SecretId=secret_arn)
+    secret = result.get("SecretString")
+    if not secret:
+        raise ValueError("Greenpixie secret has no SecretString")
+    try:
+        parsed_secret = json.loads(secret)
+        token = (
+            parsed_secret.get("api_key") or secret
+            if isinstance(parsed_secret, dict)
+            else secret
+        )
+    except ValueError:
+        token = secret
+    token = str(token).strip()
+    if not token:
+        raise ValueError("Greenpixie API key is empty")
+    return token if token.lower().startswith("bearer ") else "Bearer " + token
+
+
+def request_json(url, token):
+    request = Request(url, headers={
+        "Authorization": token,
+        "Accept": "application/json",
+    })
+    for attempt in range(MAX_API_RETRIES):
+        try:
+            with urlopen(request, timeout=30) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except HTTPError as error:
+            if error.code != 429 and error.code < 500:
+                raise RuntimeError("Greenpixie API returned HTTP %s" % error.code)
+            if attempt == MAX_API_RETRIES - 1:
+                raise RuntimeError(
+                    "Greenpixie API remained unavailable after %d attempts (HTTP %s)"
+                    % (MAX_API_RETRIES, error.code)
+                )
+            retry_after = error.headers.get("Retry-After")
+            try:
+                delay = min(float(retry_after), 60) if retry_after else 2 ** attempt
+            except ValueError:
+                delay = 2 ** attempt
+            time.sleep(max(delay, 1))
+        except URLError as error:
+            if attempt == MAX_API_RETRIES - 1:
+                raise RuntimeError("Greenpixie API request failed: %s" % error)
+            time.sleep(2 ** attempt)
+
+
+def fetch_rate_card(token):
+    query = urlencode({"limit": "1000", "line_item_product_code": "AmazonEC2"})
+    next_url = "%s/v1/ratecards/cloud/aws/full?%s" % (API_ROOT, query)
+    records = []
+    last_request_at = 0.0
+    page_count = 0
+    while next_url:
+        parsed = urlparse(next_url)
+        if parsed.scheme != "https" or parsed.hostname != "api.greenpixie.com":
+            raise ValueError("Greenpixie pagination returned an unexpected URL")
+        wait_seconds = last_request_at + API_INTERVAL_SECONDS - time.monotonic()
+        if wait_seconds > 0:
+            time.sleep(wait_seconds)
+        page = request_json(next_url, token)
+        last_request_at = time.monotonic()
+        page_count += 1
+        page_items = page_records(page)
+        records.extend(page_items)
+        next_link = (page.get("links") or {}).get("next")
+        next_url = urljoin(API_ROOT, next_link) if next_link else None
+        print(json.dumps({
+            "event": "greenpixie_rate_card_page_processed",
+            "page": page_count,
+            "page_record_count": len(page_items),
+            "total_record_count": len(records),
+            "has_next_page": bool(next_link),
+        }))
+    normalized, version = normalize_rate_records(records)
+    return normalized, version
+
+
+def job_arguments(argv):
+    parsed = {}
+    index = 0
+    while index < len(argv):
+        key = argv[index]
+        if key.startswith("--") and index + 1 < len(argv):
+            parsed[key[2:]] = argv[index + 1]
+            index += 2
+        else:
+            index += 1
+    return parsed
+
+
+def main():
+    import boto3
+
+    args = job_arguments(sys.argv)
+    required = {"GREENPIXIE_SECRET_ARN", "RATE_CARD_BUCKET", "RATE_CARD_PREFIX"}
+    missing = required.difference(args)
+    if missing:
+        raise ValueError("Missing Glue job arguments: %s" % ", ".join(sorted(missing)))
+    token = read_api_key(
+        boto3.client("secretsmanager"), args["GREENPIXIE_SECRET_ARN"]
+    )
+    records, version = fetch_rate_card(token)
+    period = previous_month()
+    snapshot_time = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    key = "%s/period=%s/snapshot-%s.json" % (
+        args["RATE_CARD_PREFIX"].strip("/"), period, snapshot_time
+    )
+    snapshot = {
+        "period": period,
+        "captured_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "version": version,
+        "rates": records,
+    }
+    boto3.client("s3").put_object(
+        Bucket=args["RATE_CARD_BUCKET"],
+        Key=key,
+        Body=json.dumps(snapshot, separators=(",", ":")).encode("utf-8"),
+        ContentType="application/json",
+    )
+    print(json.dumps({
+        "period": period,
+        "rate_card_version": version,
+        "rate_count": len(records),
+        "snapshot_key": key,
+    }))
+
+
+if __name__ == "__main__":
+    main()
