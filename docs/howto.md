@@ -4,7 +4,7 @@ This guide walks through deploying the app and generating emissions data.
 
 Before you start, make one choice: do you want to process CUR data manually, or have the application process it on a monthly schedule?
 
-- Manual — you provide CUR data for a billing month and invoke the processing Lambda yourself.
+- Manual — you provide CUR data for a billing month and start the Glue workflow yourself.
 - Scheduled — AWS continuously exports CUR data to S3 and the application processes the previous month automatically.
 
 The rest of the setup is the same for both paths. Where a step differs, the guide will tell you what to do.
@@ -43,10 +43,10 @@ flowchart TD
   B -->|Use your own CUR| C["Upload the previous completed UTC month's CUR data"]
   B -->|Use supplied sample| C
   C --> D["Set ENABLE_MONTHLY_SCHEDULE=false"]
-  D --> E["Invoke the Lambda manually"]
+  D --> E["Start the Glue workflow manually"]
   B -->|Configure monthly export| F["Configure monthly delivery to the S3 bucket"]
   F --> G["Set ENABLE_MONTHLY_SCHEDULE=true"]
-  G --> H["Lambda runs on the 4th and processes the previous month"]
+  G --> H["Glue workflow runs on the 4th and processes the previous month"]
   E --> I["Dashboard reads emissions and displays data as a chart"]
   H --> I
 ```
@@ -88,7 +88,7 @@ You can see the project files locally, including the `infrastructure` directory.
 
 ## Step 2: 🌏 Choose your processing mode
 
-Choose how CUR data will get into the application. You can manually upload and then  run the processing Lambda yourself, or configure a scheduled CUR export and run the processing using a monthly Cron.
+Choose how CUR data will get into the application. You can manually upload and start the Glue workflow yourself, or configure a scheduled CUR export and enable monthly processing.
 
 ### Manual processing
 
@@ -98,14 +98,14 @@ Choose this if you want to try the application with a single billing month.
 
 1. Create a new S3 bucket, or choose an existing bucket where you can store the CUR data.
 1. Set `CUR_BUCKET_NAME` in the env variables to be the name of that bucket
-3. Upload CUR data to that bucket, either your own or the supplied demo data. Make note of the destination path, it must match the following example:
-4. Set:
+1. Upload CUR data to that bucket, either your own or the supplied demo data. Make note of the destination path, it must match the following example:
+1. Set:
 
 ```text
 ENABLE_MONTHLY_SCHEDULE=false
 ```
 
-You will manually invoke the processing Lambda later in the guide.
+You will manually start the Glue workflow later in the guide.
 
 ### Scheduled processing
 
@@ -121,7 +121,7 @@ Choose this if you want the application to process new billing periods automatic
 ENABLE_MONTHLY_SCHEDULE=true
 ```
 
-The processing Lambda runs on the **4th of each month** and processes the previous UTC calendar month. The CUR export therefore needs to have delivered that month's data before the scheduled run.
+The Glue workflow runs on the **4th of each month** and processes the previous UTC calendar month. The CUR export therefore needs to have delivered that month's data before the scheduled run.
 
 ### CUR data expectations
 
@@ -148,11 +148,10 @@ CUR_DATA_PREFIX=billing/greenpixie-cur2
 
 For **manual processing**, you'll upload the files for the billing month you want to process to this location.
 
-
-
 ### You'll know you've got this right when
 
 You have:
+
 <!-- todo these aren't correct -->
 
 - an S3 bucket containing your CUR data if you're using **manual processing**, or
@@ -173,7 +172,7 @@ Follow Greenpixie's [guide to generating an API key](https://greenpixie.com/docs
 
 Keep the key secret. Do not put it directly into the application configuration or commit it to Git.
 
-The next step stores it in AWS Secrets Manager so that the processing Lambda can access it server-side.
+The next step stores it in AWS Secrets Manager so that the Glue snapshot job can access it server-side.
 
 ---
 
@@ -234,19 +233,34 @@ The bootstrap command completes successfully for `eu-north-1`.
 
 ### 5.3 Store the Greenpixie API key
 
-Create the secret in AWS Secrets Manager:
+Create the secret in AWS Secrets Manager as JSON. Glue's custom REST authentication maps the `api_key` field to the `Authorization` header, so include the `Bearer ` prefix:
 
 ```sh
 printf 'Greenpixie API key: '
 read -r -s GREENPIXIE_API_KEY
 printf '\n'
 
-printf '%s' "$GREENPIXIE_API_KEY" | aws secretsmanager create-secret \
+printf '{"api_key":"Bearer %s"}' "$GREENPIXIE_API_KEY" | aws secretsmanager create-secret \
   --name greenpixie-api-key \
   --secret-string file:///dev/stdin \
   --region eu-north-1 \
   --query ARN \
   --output text
+
+unset GREENPIXIE_API_KEY
+```
+
+If the secret already exists, update it using the same JSON format:
+
+```sh
+printf 'Greenpixie API key: '
+read -r -s GREENPIXIE_API_KEY
+printf '\n'
+
+printf '{"api_key":"Bearer %s"}' "$GREENPIXIE_API_KEY" | aws secretsmanager put-secret-value \
+  --secret-id greenpixie-api-key \
+  --secret-string file:///dev/stdin \
+  --region eu-north-1
 
 unset GREENPIXIE_API_KEY
 ```
@@ -259,8 +273,6 @@ GREENPIXIE_SECRET_ARN
 
 in `infrastructure/.env`.
 
-If the secret already exists, update it with `put-secret-value` rather than creating it again.
-
 ### You'll know it worked when
 
 `GREENPIXIE_SECRET_ARN` contains the ARN of the `greenpixie-api-key` secret in your target AWS account.
@@ -272,7 +284,7 @@ If the secret already exists, update it with `put-secret-value` rather than crea
 The application is deployed as two independent CDK stacks:
 
 - **Site stack** — deploys the dashboard and creates the emissions-data bucket.
-- **Processing stack** — deploys the Lambda and scheduled processing pipeline.
+- **Processing stack** — deploys the rate-card snapshot job, CUR transform job, and workflow triggers.
 
 Deploy the site first because the processing stack needs the emissions-data bucket created by the site stack.
 
@@ -310,15 +322,15 @@ npm run deploy:processing -- --profile PROFILE
 
 ### You'll know it worked when
 
-The CDK deployment completes successfully and the processing Lambda has been created.
+The CDK deployment completes successfully and outputs the workflow name, manual start trigger, and both Glue job names.
 
-Make a note of the Lambda function name. You'll need it when manually triggering a processing run.
+Make a note of the manual start trigger name. You'll use it to run both jobs in sequence.
 
 ---
 
 ## Step 7: 📦 Make your data available
 
-For options 1a and 1b, manually upload the files for the previous completed UTC billing month to the configured CUR bucket. The Lambda processes the previous month; it does not use a requested billing period from the invocation payload.
+For options 1a and 1b, manually upload the files for the previous completed UTC billing month to the configured CUR bucket. The Glue workflow processes the previous month; it does not accept a requested billing period.
 
 ### For option 1a: your own CUR files
 
@@ -370,15 +382,15 @@ s3://<CUR_BUCKET>/<CUR_DATA_PREFIX>/data/BILLING_PERIOD=YYYY-MM/
 
 You can see the expected CUR file or files in the S3 location for the previous completed UTC billing month.
 
-> **Important:** The Lambda processes the previous UTC calendar month. The `BILLING_PERIOD` directory must match that month.
+> **Important:** The Glue workflow processes the previous UTC calendar month. The `BILLING_PERIOD` directory must match that month.
 
 ---
 
 ## Step 8: 🧪 Generate emissions data
 
-For one-off uploads (options 1a and 1b), manually invoke the processing Lambda after uploading the previous completed UTC month. For a recurring CUR export, the monthly schedule invokes it automatically when `ENABLE_MONTHLY_SCHEDULE=true`.
+For one-off uploads (options 1a and 1b), manually start the Glue workflow after uploading the previous completed UTC month. For a recurring CUR export, the monthly trigger starts it automatically when `ENABLE_MONTHLY_SCHEDULE=true`.
 
-The Lambda selects the previous UTC calendar month automatically.
+The workflow's jobs select the previous UTC calendar month automatically.
 
 ### Before you start
 
@@ -388,30 +400,33 @@ The current month does not have a complete dataset available, and older historic
 
 ### Do this
 
-Invoke the Lambda for the previous completed UTC month:
+Start the workflow for the previous completed UTC month:
 
 ```sh
-aws lambda invoke \
-  --function-name <PROCESSING_LAMBDA_NAME> \
+aws glue start-trigger \
+  --name <PROCESSING_START_TRIGGER_NAME> \
   --region eu-north-1 \
-  --profile PROFILE \
-  --cli-binary-format raw-in-base64-out \
-  /tmp/carbon-processing-result.json
+  --profile PROFILE
 ```
 
-Then inspect the result:
+Check the latest workflow status with:
 
 ```sh
-cat /tmp/carbon-processing-result.json
+aws glue get-workflow-runs \
+  --name <PROCESSING_WORKFLOW_NAME> \
+  --max-results 1 \
+  --query 'Runs[0].Status' \
+  --region eu-north-1 \
+  --profile PROFILE
 ```
 
-Replace `<PROCESSING_LAMBDA_NAME>` with the Lambda function created in Step 6.
+Replace the trigger and workflow placeholders with the outputs from the processing stack.
 
 Make sure your S3 data is under the `BILLING_PERIOD` directory for the previous completed UTC month.
 
 ### You'll know it worked when
 
-The Lambda invocation succeeds and the generated `emissions.json` is written to the emissions-data bucket.
+Both Glue jobs succeed and the generated `emissions.json` is written to the emissions-data bucket.
 
 The website retrieves this file through CloudFront.
 
@@ -420,11 +435,11 @@ The website retrieves this file through CloudFront.
 Check these things in order:
 
 1. **Is the CUR data in the expected S3 location?**
-2. **Did the Lambda invocation complete successfully?**
+2. **Did both workflow jobs complete successfully?**
 3. **Does `emissions.json` exist in the emissions-data bucket?**
 4. **Is the website pointing at the same emissions-data bucket created during the site deployment?**
 
-The Lambda logs in CloudWatch are the next place to look if the invocation itself fails.
+The snapshot and transform jobs' CloudWatch logs are the next place to look if a workflow run fails.
 
 ---
 
@@ -465,18 +480,18 @@ This project visualises the trend but does not attempt to attribute changes betw
 
 ## What happens after deployment?
 
-When `ENABLE_MONTHLY_SCHEDULE=true`, the processing Lambda is scheduled to run monthly. With it set to `false`, there is no scheduled rule and processing must be invoked manually.
+When `ENABLE_MONTHLY_SCHEDULE=true`, a Glue scheduled trigger starts the workflow monthly. With it set to `false`, the schedule trigger is absent and processing can be started using the on-demand trigger.
 
 The scheduled job runs on the **4th of each month**, after Greenpixie's previous-month rate-card refresh.
 
-Each run:
+Each workflow run:
 
-1. reads the relevant CUR data from S3
-2. retrieves the Greenpixie rate card
-3. joins usage data with emissions factors
-4. calculates emissions
-5. aggregates the results
-6. writes `emissions.json` to the emissions-data bucket
+1. reads the Greenpixie rate card over HTTPS in the Glue snapshot job
+2. stores a timestamped rate-card snapshot in the emissions-data bucket
+3. starts the transform job after the snapshot succeeds
+4. reads CUR files through Glue's S3 source
+5. joins usage data with emissions factors and aggregates emissions
+6. writes `data/emissions.json` to the emissions-data bucket
 
 The dashboard then reads the generated JSON data.
 
@@ -495,7 +510,7 @@ Check that:
 - CDK has been bootstrapped in that account and region
 - the values in `infrastructure/.env` are correct
 
-### The processing Lambda cannot find CUR data
+### The transform job cannot find CUR data
 
 Check that:
 
@@ -504,18 +519,19 @@ Check that:
 - the files are under `/data/BILLING_PERIOD=YYYY-MM/`
 - the `BILLING_PERIOD` directory matches the previous UTC calendar month
 
-### The processing Lambda cannot access Greenpixie
+### The snapshot job cannot access Greenpixie
 
 Check that:
 
 - the `greenpixie-api-key` secret exists
 - `GREENPIXIE_SECRET_ARN` points to that secret
-- the Lambda has permission to read the secret
+- the secret contains a valid Greenpixie key; JSON `{"api_key":"Bearer <API key>"}` and legacy plain-string values are both accepted
+- the snapshot job role can read the secret
 - the API key itself is valid
 
-### The Lambda runs but no emissions data is produced
+### The workflow runs but no emissions data is produced
 
-Check the Lambda logs in CloudWatch.
+Check the rate-card snapshot and transform jobs' CloudWatch logs.
 
 In particular, verify that the CUR rows contain the pricing information required to match them to the Greenpixie rate card.
 
@@ -529,7 +545,7 @@ Some current limitations include:
 
 - processing is designed around monthly data
 - the MVP expects CSV/GZIP CUR data
-- the processing Lambda has finite runtime and memory limits
+- the Glue Spark jobs have finite runtime and worker limits
 - the visualisation shows trends but does not attribute changes to usage versus emissions factors
 - historical reproducibility would require versioned rate-card data and retained source data
 

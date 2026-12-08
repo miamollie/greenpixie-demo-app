@@ -28,9 +28,13 @@ The app is split into two independently deployable AWS CDK stacks. Both default 
 flowchart LR
 
   subgraph Processing[CarbonProcessingStack]
-    Schedule[Optional EventBridge monthly schedule] -. when enabled .-> Processor[Processing Lambda]
-    Manual[Manual invocation] --> Processor
-    CUR[(Configured CUR S3 bucket)] --> Processor
+    Schedule[Optional monthly Glue trigger] -. when enabled .-> Snapshot[Rate-card snapshot job]
+    Manual[Manual workflow start] --> Snapshot
+    Greenpixie[Greenpixie REST API] -->|HTTPS via Python Shell| Snapshot
+    Snapshot -->|Versioned rate-card JSON| RateSnapshot[(Private emissions S3 bucket)]
+    RateSnapshot --> Transform[CUR transform job]
+    CUR[(Configured CUR S3 bucket)] -->|Glue S3 source| Transform
+    Transform -->|data/emissions.json| RateSnapshot
   end
 
   subgraph Visualisation[CarbonVisualiserStack]
@@ -41,42 +45,35 @@ flowchart LR
     Headers[Security headers policy] -. applied to .-> CloudFront
   end
 
-  Secret[Secrets Manager] -->|API key| Processor
-  Processor -->|Fetch rate card| Greenpixie[Greenpixie API]
-  Processor -->|Write emissions.json| EmissionsBucket
+  Secret[Secrets Manager] -->|Bearer API key| Snapshot
   Certificate[Optional ACM certificate in us-east-1] -. custom domain .-> CloudFront
 ```
 
 ### `CarbonProcessingStack`
 
-The MVP is a bounded ETL pipeline implemented as a TypeScript Lambda. It reads from the single CUR bucket and prefix configured through `CUR_BUCKET_NAME` and `CUR_DATA_PREFIX`, whether that bucket contains manually uploaded files or a recurring AWS CUR export. The input bucket is selected and managed outside the processing stack.
+The MVP uses two serverless Glue jobs coordinated by a Glue workflow. The rate-card snapshot job is Python Shell; the CUR transform is Spark. The CUR bucket and prefix are configured through `CUR_BUCKET_NAME` and `CUR_DATA_PREFIX`; the input bucket is selected and managed outside the processing stack.
 
-Each invocation processes the previous UTC calendar month. It:
+The rate-card snapshot job calls Greenpixie's REST API over HTTPS using Python's standard library and reads its bearer token from Secrets Manager. It writes a timestamped JSON snapshot to the private emissions bucket under `data/greenpixie/rate-cards/period=YYYY-MM/`. The snapshot preserves the factor version used by that run. This avoids relying on Glue's Spark `rest` provider, which is not present in the deployed runtime.
 
-1. reads AWS CUR CSV/GZIP files from S3;
-2. retrieves the Greenpixie rate card;
-3. joins the datasets using `pricing_rate_code` and `pricing_unit`;
-4. converts per-unit tonnes CO₂e into kg CO₂e;
-5. aggregates emissions by month and service;
-6. validates the result;
-7. writes a public-safe `data/emissions.json` file to a separate emissions bucket.
+After the snapshot succeeds, the transform job reads that S3 snapshot and the previous month's CUR CSV/GZIP objects through Glue's S3 source. It joins on `pricing_rate_code` and `pricing_unit`, converts tonnes CO₂e to kg CO₂e, aggregates by service, validates the result, merges it into the existing monthly history, and publishes `data/emissions.json` for the dashboard.
 
-When `ENABLE_MONTHLY_SCHEDULE=true`, EventBridge invokes the Lambda at 08:00 UTC on the fourth of each month, after Greenpixie's previous-month rate-card refresh. The schedule is not created when this setting is false.
+When `ENABLE_MONTHLY_SCHEDULE=true`, a Glue scheduled trigger starts the workflow at 08:00 UTC on the fourth of each month, after Greenpixie's previous-month rate-card refresh. The schedule trigger is omitted when this setting is false. A manual on-demand trigger is always available and runs both jobs in order.
 
-The Lambda can also be invoked manually. Manual and scheduled invocations both process the previous UTC calendar month; the invocation does not accept a billing period override.
+Both jobs derive the previous UTC calendar month and use it to identify CUR input and snapshot paths. The current workflow does not accept a billing period override.
 
-The MVP supports CSV and CSV/GZIP only. It doesn't use Glue, Athena, or Step Functions.
+The MVP supports CSV and CSV/GZIP CUR data. It does not use a Glue Data Catalog, Athena, or Step Functions.
 
 Current processing boundaries:
 
 | Setting                                 |             Value |
 | --------------------------------------- | ----------------: |
-| Lambda timeout                          |        14 minutes |
-| Lambda memory                           |             2 GiB |
+| Rate-card snapshot capacity             |        0.0625 DPU |
+| CUR transform capacity                  |  2 `G.1X` workers |
+| Glue job timeout                        |        30 minutes |
 | Default combined compressed-input limit |            64 MiB |
 | Processing unit                         | One billing month |
 
-`CUR_MAX_BYTES` can be used to change the input-size limit. If a month exceeds the cap or the Lambda times out, the next step should be to move the join to the Phase 1 architecture, rather than continually increasing Lambda resources.
+`CUR_MAX_BYTES` can be used to change the input-size limit. The API snapshot is versioned so transform runs can be replayed against the same factors. Only the join uses Spark; the API fetch stays on the lower-capacity Python Shell runtime.
 
 Lines without a rate code are skipped. A coded line without a matching Greenpixie factor fails the run rather than silently publishing an incomplete estimate.
 
@@ -97,24 +94,13 @@ CloudFront serves the site from the site bucket and routes requests for `/data/e
 
 The site deployment manages only the site-assets bucket. The processing stack writes to the separate emissions bucket.
 
-This separation means the browser can retrieve the generated dataset without either S3 bucket being public. The Greenpixie API key remains in Secrets Manager and is only used by the processing Lambda.
+This separation means the browser can retrieve the generated dataset without either S3 bucket being public. The Greenpixie API key remains in Secrets Manager and is read only by the rate-card snapshot job. Rate-card snapshots are stored in the same private emissions bucket, outside the CloudFront data path.
 
-## Why a lambda?
+## Why Two Glue Jobs?
 
-For this experiment, a single Lambda is the smallest reasonable way to prove the data integration.
+The dedicated snapshot job stores Greenpixie responses in S3; a dependent transform job combines that snapshot with CUR through Glue's S3 source. This separates API failures from CUR processing and makes the exact rate-card input auditable and reusable.
 
-It can:
-
-- retrieve the rate card;
-- read the CUR files;
-- perform the join and aggregation;
-- publish the result.
-
-That keeps the infrastructure easy to deploy and understand. There is no need to introduce a data catalogue, query engine or workflow orchestrator just to process one small monthly dataset.
-
-The trade-off is that Lambda has finite execution time, memory and temporary storage. It also means the application owns the CSV parsing, joining and validation logic.
-
-That's acceptable for a bounded demonstration. It is not a good general-purpose architecture for large or unpredictable CUR exports.
+The trade-off is a small custom API client in the snapshot script. The direct HTTPS call makes pagination and retry behavior explicit, while the bearer token remains in Secrets Manager.
 
 ## What would change for production?
 
@@ -140,7 +126,7 @@ Greenpixie API ──> rate-card snapshot
 
 AWS Glue would catalogue the CUR data, allowing Athena to query the files directly in S3.
 
-Athena could perform the rate-code join and aggregation using SQL rather than loading the entire dataset into Lambda memory.
+Athena could perform the rate-code join and aggregation using SQL rather than loading and parsing CUR rows in the Glue job.
 
 This would be a better fit for larger CUR exports and make the transformation easier to inspect and modify.
 
@@ -161,13 +147,13 @@ Step Functions could coordinate the longer-running stages:
 
 This adds orchestration and retry visibility, but also introduces another service to configure and operate.
 
-It is not needed while the processing job fits comfortably inside one Lambda invocation.
+It is not needed while the monthly processing fits comfortably inside the two-job Glue workflow.
 
 ### Preserve source data and rate-card versions
 
 A production implementation should preserve the inputs used to generate each result.
 
-At the moment, the processing Lambda retrieves the current Greenpixie rate card when it runs. Storing versioned rate-card snapshots in private S3 would make it possible to reproduce historical calculations using the same emissions factors.
+The snapshot job retrieves the current Greenpixie rate card when it runs. Keeping each snapshot in private S3 makes it possible to reproduce historical calculations using the same emissions factors.
 
 Likewise, CUR data should be retained rather than overwritten as new exports arrive.
 
@@ -244,7 +230,7 @@ The visualisation should therefore be read as a trend, not as an explanation of 
 
 ### Monthly processing and changing data
 
-When enabled, the processing schedule runs on the 4th of each month, after Greenpixie's previous-month rate-card refresh. One-off manual-upload setups leave the schedule disabled and invoke the Lambda manually for the previous UTC calendar month.
+When enabled, the processing schedule starts the Glue workflow on the 4th of each month, after Greenpixie's previous-month rate-card refresh. One-off manual-upload setups leave the schedule disabled and start the workflow manually for the previous UTC calendar month.
 
 For scheduled processing to succeed, the CUR export must have delivered the previous month by then. The monthly cadence also means the dashboard does not currently explore finer-grained changes in carbon intensity, such as differences between running workloads at different times of day.
 
@@ -252,7 +238,7 @@ That would be a useful area to investigate in a more detailed implementation.
 
 ### Data completeness
 
-The processing Lambda skips CUR lines without a rate code, but fails if a coded line has no corresponding Greenpixie factor.
+The transform job skips CUR lines without a rate code, but fails if a coded line has no corresponding Greenpixie factor.
 
 This is deliberate: publishing a partial result without making the data gap visible could be misleading.
 
@@ -260,13 +246,13 @@ A production pipeline would benefit from more comprehensive data-quality reporti
 
 ## Summary of the choices
 
-| Area          | MVP choice           | Why                                                | When to reconsider                                      |
-| ------------- | -------------------- | -------------------------------------------------- | ------------------------------------------------------- |
-| Processing    | TypeScript Lambda    | Minimal infrastructure for a small monthly dataset | Input size or runtime exceeds the defined boundary      |
-| Data query    | In-memory CSV join   | Simple to implement and reproduce                  | Larger datasets or more complex transformations         |
-| Orchestration | Optional EventBridge schedule or manual invocation | Simple monthly processing when recurring CUR delivery is enabled | Multiple dependent or long-running stages               |
-| Storage       | S3                   | Simple, low-cost object storage                    | More advanced data lifecycle or analytical requirements |
-| Presentation  | Static site + uPlot  | One lightweight public chart                       | More complex dashboards, filtering or alerting          |
-| Delivery      | CloudFront           | HTTPS delivery without public S3 buckets           | Additional access-control or distribution needs         |
+| Area          | MVP choice                                      | Why                                                              | When to reconsider                                      |
+| ------------- | ----------------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------- |
+| Processing    | Glue Python Shell snapshot + Spark transform    | Low-cost API extraction and replayable monthly factors           | The workflow grows beyond two dependent jobs            |
+| Data query    | In-memory CSV join                              | Simple to implement and reproduce                                | Larger datasets or more complex transformations         |
+| Orchestration | Optional Glue scheduled trigger or manual start | Simple monthly processing when recurring CUR delivery is enabled | Multiple dependent or long-running stages               |
+| Storage       | S3                                              | Simple, low-cost object storage                                  | More advanced data lifecycle or analytical requirements |
+| Presentation  | Static site + uPlot                             | One lightweight public chart                                     | More complex dashboards, filtering or alerting          |
+| Delivery      | CloudFront                                      | HTTPS delivery without public S3 buckets                         | Additional access-control or distribution needs         |
 
 The guiding principle is to use the smallest architecture that demonstrates the idea, while being explicit about the point at which that architecture stops being appropriate.
