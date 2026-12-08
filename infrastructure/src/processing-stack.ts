@@ -15,6 +15,8 @@ export interface CarbonProcessingStackProps extends cdk.StackProps {
 }
 
 const RATE_CARD_PREFIX = "data/greenpixie/rate-cards";
+const MAX_GREENPIXIE_RECORDS = "750000";
+const ALLOW_INCOMPLETE_RATE_CARD = "true";
 
 export class CarbonProcessingStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: CarbonProcessingStackProps) {
@@ -111,11 +113,13 @@ export class CarbonProcessingStack extends cdk.Stack {
       },
       glueVersion: "3.0",
       maxCapacity: 0.0625,
-      timeout: 30,
+      timeout: 60,
       maxRetries: 1,
       defaultArguments: {
         "--job-language": "python",
         "--GREENPIXIE_SECRET_ARN": greenpixieSecretArn,
+        "--MAX_RATE_CARD_RECORDS": MAX_GREENPIXIE_RECORDS,
+        "--ALLOW_INCOMPLETE_RATE_CARD": ALLOW_INCOMPLETE_RATE_CARD,
         "--RATE_CARD_BUCKET": emissionsBucketName,
         "--RATE_CARD_PREFIX": RATE_CARD_PREFIX,
       },

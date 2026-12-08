@@ -43,7 +43,7 @@ def calculate_rows(rows, rates):
     return totals, matched_rows
 
 
-def merge_history(existing, period, totals, version):
+def merge_history(existing, period, totals, version, rate_card_complete=True, unmatched_cur_rows=0):
     old_periods = [] if not existing or existing.get("dataset") == "demo" else existing.get("periods", [])
     old_series = [] if not existing or existing.get("dataset") == "demo" else existing.get("series", [])
     periods = sorted(set(old_periods + [period]))
@@ -68,6 +68,16 @@ def merge_history(existing, period, totals, version):
         }
         series["values"][periods.index(period)] = round(value, 6)
         services[label] = series
+    methodology = "Estimated from AWS CUR usage and Greenpixie rate-card factors for %s (methodology %s); not a direct energy measurement." % (period, version)
+    if not rate_card_complete or unmatched_cur_rows:
+        partial_reasons = []
+        if not rate_card_complete:
+            partial_reasons.append("rate-card snapshot was truncated")
+        if unmatched_cur_rows:
+            partial_reasons.append(
+                "%d CUR rows without factors were excluded" % unmatched_cur_rows
+            )
+        methodology += " Partial result: %s." % "; ".join(partial_reasons)
     return {
         "schema_version": 1,
         "dataset": "greenpixie",
@@ -76,8 +86,13 @@ def merge_history(existing, period, totals, version):
         "period": "month",
         "periods": periods,
         "series": sorted(services.values(), key=lambda item: item["label"]),
-        "methodology": "Estimated from AWS CUR usage and Greenpixie rate-card factors for %s (methodology %s); not a direct energy measurement." % (period, version),
+        "methodology": methodology,
         "methodology_version": version,
+        "data_quality": {
+            "complete": rate_card_complete and unmatched_cur_rows == 0,
+            "rate_card_complete": rate_card_complete,
+            "unmatched_cur_rows": unmatched_cur_rows,
+        },
     }
 
 
@@ -198,19 +213,31 @@ def main():
         | F.isnan(F.col("usage"))
     )
     unmatched_count = unmatched.count()
+    rate_card_complete = snapshot.get("complete", True)
     if unmatched_count:
         sample = unmatched.select("rate_code", "cur_unit").distinct().limit(5).collect()
-        raise ValueError(
-            "%d CUR rate-code/unit rows did not match Greenpixie factors; sample: %s"
-            % (unmatched_count, ", ".join("%s/%s" % (row.rate_code, row.cur_unit) for row in sample))
-        )
+        if rate_card_complete:
+            raise ValueError(
+                "%d CUR rate-code/unit rows did not match Greenpixie factors; sample: %s"
+                % (unmatched_count, ", ".join("%s/%s" % (row.rate_code, row.cur_unit) for row in sample))
+            )
+        print(json.dumps({
+            "event": "partial_rate_card_unmatched_cur_rows",
+            "count": unmatched_count,
+            "sample": ["%s/%s" % (row.rate_code, row.cur_unit) for row in sample],
+        }))
+    matched = joined.filter(
+        F.col("factor").isNotNull()
+        & F.col("usage").isNotNull()
+        & ~F.isnan(F.col("usage"))
+    )
     totals = {
         row.service: float(row.kg_co2e)
-        for row in joined.groupBy("service").agg(
+        for row in matched.groupBy("service").agg(
             F.sum(F.col("usage") * F.col("factor") * F.lit(1000)).alias("kg_co2e")
         ).collect()
     }
-    if not totals:
+    if not totals and rate_card_complete:
         raise ValueError("No CUR rows matched Greenpixie factors")
 
     from botocore.exceptions import ClientError
@@ -225,7 +252,14 @@ def main():
         if error.response.get("Error", {}).get("Code") not in ("NoSuchKey", "404"):
             raise
         existing = None
-    history = merge_history(existing, period, totals, snapshot.get("version", "unknown"))
+    history = merge_history(
+        existing,
+        period,
+        totals,
+        snapshot.get("version", "unknown"),
+        rate_card_complete=rate_card_complete,
+        unmatched_cur_rows=unmatched_count,
+    )
     s3.put_object(
         Bucket=args["EMISSIONS_BUCKET"],
         Key="data/emissions.json",
@@ -238,6 +272,8 @@ def main():
         "snapshot": snapshot_key,
         "compressed_cur_bytes": compressed_bytes,
         "services": len(totals),
+        "rate_card_complete": rate_card_complete,
+        "unmatched_cur_rows": unmatched_count,
     }))
     job.commit()
 

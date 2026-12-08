@@ -1,5 +1,7 @@
+import json
 import unittest
 from datetime import datetime, timezone
+from io import BytesIO
 from unittest.mock import patch
 
 from extract_rate_card import (
@@ -7,6 +9,8 @@ from extract_rate_card import (
     normalize_rate_records,
     page_records,
     read_api_key,
+    secret_region,
+    write_snapshot,
 )
 from transform_glue import calculate_rows, merge_history, previous_month
 
@@ -51,12 +55,24 @@ class GlueJobTests(unittest.TestCase):
 
         self.assertEqual(read_api_key(SecretsClient(), "secret-arn"), "Bearer test-token")
 
+    def test_secret_region_comes_from_complete_secret_arn(self):
+        self.assertEqual(
+            secret_region(
+                "arn:aws:secretsmanager:eu-north-1:424795685451:secret:key-AbCdEf"
+            ),
+            "eu-north-1",
+        )
+
+    def test_secret_region_rejects_non_secret_arn(self):
+        with self.assertRaisesRegex(ValueError, "complete Secrets Manager ARN"):
+            secret_region("secret-name")
+
     def test_page_records_handles_object_and_column_array_rows(self):
-        records = page_records({
+        records = list(page_records({
             "columns": ["rate_code", "pricing_unit"],
             "version": "meth-v6",
             "records": [{"rate_code": "sku"}, ["other", "Hrs"]],
-        })
+        }))
         self.assertEqual(records[0]["version"], "meth-v6")
         self.assertEqual(records[1], {
             "rate_code": "other",
@@ -84,14 +100,83 @@ class GlueJobTests(unittest.TestCase):
                 "records": [["second", "Hrs", "0.2"]],
             },
         ]
+        rate_rows_file = BytesIO()
         with patch("extract_rate_card.request_json", side_effect=pages) as request:
             with patch("extract_rate_card.time.sleep"):
-                records, version = fetch_rate_card("Bearer test-token")
+                record_count, version, complete = fetch_rate_card(
+                    "Bearer test-token", rate_rows_file
+                )
 
+        rate_rows_file.seek(0)
+        records = json.loads(rate_rows_file.read())
+        self.assertEqual(record_count, 2)
         self.assertEqual(version, "meth-v6")
+        self.assertTrue(complete)
         self.assertEqual([row["rate_code"] for row in records], ["first", "second"])
         self.assertEqual(request.call_count, 2)
         self.assertTrue(request.call_args_list[1].args[0].endswith("/v1/ratecards/page/2"))
+
+    def test_rate_card_fetch_returns_partial_rows_when_enabled(self):
+        page = {
+            "records": [
+                {"rate_code": "first", "pricing_unit": "Hrs"},
+                {"rate_code": "second", "pricing_unit": "Hrs"},
+            ],
+        }
+        rows_file = BytesIO()
+        with patch("extract_rate_card.request_json", return_value=page):
+            record_count, version, complete = fetch_rate_card(
+                "Bearer test-token", rows_file, max_records=1, allow_incomplete=True
+            )
+        rows_file.seek(0)
+        rows = json.loads(rows_file.read())
+        self.assertEqual(record_count, 1)
+        self.assertEqual(version, "unknown")
+        self.assertFalse(complete)
+        self.assertEqual([row["rate_code"] for row in rows], ["first"])
+
+    def test_rate_card_fetch_still_fails_at_limit_when_disabled(self):
+        page = {
+            "records": [
+                {"rate_code": "first", "pricing_unit": "Hrs"},
+                {"rate_code": "second", "pricing_unit": "Hrs"},
+            ],
+        }
+        with patch("extract_rate_card.request_json", return_value=page):
+            with self.assertRaisesRegex(RuntimeError, "no snapshot was published"):
+                fetch_rate_card("Bearer test-token", BytesIO(), max_records=1)
+
+    def test_snapshot_stream_composes_valid_json(self):
+        rates_file = BytesIO(b'[{"rate_code":"sku","pricing_unit":"Hrs"}]')
+        snapshot_file = BytesIO()
+        write_snapshot(
+            rates_file,
+            snapshot_file,
+            "2026-11",
+            "2026-12-08T00:00:00Z",
+            "meth-v6",
+            complete=False,
+            rate_count=1,
+            max_records=1,
+        )
+        snapshot = json.loads(snapshot_file.getvalue())
+        self.assertEqual(snapshot["period"], "2026-11")
+        self.assertEqual(snapshot["version"], "meth-v6")
+        self.assertFalse(snapshot["complete"])
+        self.assertEqual(snapshot["rates"][0]["rate_code"], "sku")
+
+    def test_partial_history_marks_incomplete_data_quality(self):
+        merged = merge_history(
+            None,
+            "2026-11",
+            {"AmazonEC2": 1.25},
+            "meth-v6",
+            rate_card_complete=False,
+            unmatched_cur_rows=3,
+        )
+        self.assertFalse(merged["data_quality"]["complete"])
+        self.assertEqual(merged["data_quality"]["unmatched_cur_rows"], 3)
+        self.assertIn("Partial result", merged["methodology"])
 
     def test_join_aggregates_usage_and_converts_tonnes_to_kilograms(self):
         rows = [
