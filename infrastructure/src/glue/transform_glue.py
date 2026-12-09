@@ -68,6 +68,8 @@ def merge_history(existing, period, totals, version, rate_card_complete=True, un
         }
         series["values"][periods.index(period)] = round(value, 6)
         services[label] = series
+    if not services:
+        raise ValueError("Refusing to publish emissions data with an empty series")
     methodology = "Estimated from AWS CUR usage and Greenpixie rate-card factors for %s (methodology %s); not a direct energy measurement." % (period, version)
     if not rate_card_complete or unmatched_cur_rows:
         partial_reasons = []

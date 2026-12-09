@@ -172,6 +172,16 @@ class GlueJobTests(unittest.TestCase):
                 [{"pricing_rate_code": "unknown", "pricing_unit": "Hrs"}], {}
             )
 
+    def test_merge_rejects_empty_series(self):
+        with self.assertRaisesRegex(ValueError, "empty series"):
+            merge_history(
+                {"dataset": "demo", "periods": [], "series": []},
+                "2026-11",
+                {},
+                "meth-v6",
+                rate_card_complete=False,
+            )
+
     def test_merge_preserves_other_months_and_replaces_target_month(self):
         existing = {
             "dataset": "greenpixie",

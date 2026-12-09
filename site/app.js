@@ -220,7 +220,15 @@ function render(data) {
 async function loadData() {
   try {
     const live = await fetch("/data/emissions.json", { cache: "no-store" });
-    if (live.ok) return await live.json();
+    if (live.ok) {
+      const liveData = await live.json();
+      const hasSeries =
+        Array.isArray(liveData.series) && liveData.series.length > 0;
+      const hasObservations =
+        Array.isArray(liveData.observations) &&
+        liveData.observations.length > 0;
+      if (hasSeries || hasObservations) return liveData;
+    }
   } catch {
     // Keep the chart available while live data is unavailable.
   }
