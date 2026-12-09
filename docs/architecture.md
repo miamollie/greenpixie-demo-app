@@ -67,9 +67,9 @@ Current processing boundaries:
 
 | Setting                                 |             Value |
 | --------------------------------------- | ----------------: |
-| Rate-card snapshot capacity             |        0.0625 DPU |
-| Rate-card snapshot timeout              |        60 minutes |
-| CUR transform capacity                  |  2 `G.1X` workers |
+| Rate-card snapshot capacity             |             1 DPU |
+| Rate-card snapshot timeout              |        90 minutes |
+| CUR transform capacity                  |  4 `G.1X` workers |
 | CUR transform timeout                   |        30 minutes |
 | Default combined compressed-input limit |            64 MiB |
 | Processing unit                         | One billing month |

@@ -110,8 +110,8 @@ export class CarbonProcessingStack extends cdk.Stack {
         scriptLocation: snapshotScript.s3ObjectUrl,
       },
       glueVersion: "3.0",
-      maxCapacity: 0.0625,
-      timeout: 60,
+      maxCapacity: 1,
+      timeout: 90,
       maxRetries: 1,
       defaultArguments: {
         "--job-language": "python",
@@ -130,7 +130,7 @@ export class CarbonProcessingStack extends cdk.Stack {
       },
       glueVersion: "6.0",
       workerType: "G.1X",
-      numberOfWorkers: 2,
+      numberOfWorkers: 4,
       timeout: 30,
       maxRetries: 1,
       defaultArguments: {

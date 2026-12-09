@@ -208,7 +208,7 @@ def main():
         F.coalesce(F.trim(F.col("line_item_product_code")), F.lit("Unknown")).alias("service"),
     ).filter(F.col("rate_code").isNotNull() & (F.col("rate_code") != ""))
 
-    joined = cur.join(rates, ["rate_code", "cur_unit"], "left")
+    joined = cur.join(F.broadcast(rates), ["rate_code", "cur_unit"], "left")
     unmatched = joined.filter(
         F.col("factor").isNull()
         | F.col("usage").isNull()
