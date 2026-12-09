@@ -116,36 +116,6 @@ class GlueJobTests(unittest.TestCase):
         self.assertEqual(request.call_count, 2)
         self.assertTrue(request.call_args_list[1].args[0].endswith("/v1/ratecards/page/2"))
 
-    def test_rate_card_fetch_returns_partial_rows_when_enabled(self):
-        page = {
-            "records": [
-                {"rate_code": "first", "pricing_unit": "Hrs"},
-                {"rate_code": "second", "pricing_unit": "Hrs"},
-            ],
-        }
-        rows_file = BytesIO()
-        with patch("extract_rate_card.request_json", return_value=page):
-            record_count, version, complete = fetch_rate_card(
-                "Bearer test-token", rows_file, max_records=1, allow_incomplete=True
-            )
-        rows_file.seek(0)
-        rows = json.loads(rows_file.read())
-        self.assertEqual(record_count, 1)
-        self.assertEqual(version, "unknown")
-        self.assertFalse(complete)
-        self.assertEqual([row["rate_code"] for row in rows], ["first"])
-
-    def test_rate_card_fetch_still_fails_at_limit_when_disabled(self):
-        page = {
-            "records": [
-                {"rate_code": "first", "pricing_unit": "Hrs"},
-                {"rate_code": "second", "pricing_unit": "Hrs"},
-            ],
-        }
-        with patch("extract_rate_card.request_json", return_value=page):
-            with self.assertRaisesRegex(RuntimeError, "no snapshot was published"):
-                fetch_rate_card("Bearer test-token", BytesIO(), max_records=1)
-
     def test_snapshot_stream_composes_valid_json(self):
         rates_file = BytesIO(b'[{"rate_code":"sku","pricing_unit":"Hrs"}]')
         snapshot_file = BytesIO()
@@ -155,14 +125,13 @@ class GlueJobTests(unittest.TestCase):
             "2026-11",
             "2026-12-08T00:00:00Z",
             "meth-v6",
-            complete=False,
+            complete=True,
             rate_count=1,
-            max_records=1,
         )
         snapshot = json.loads(snapshot_file.getvalue())
         self.assertEqual(snapshot["period"], "2026-11")
         self.assertEqual(snapshot["version"], "meth-v6")
-        self.assertFalse(snapshot["complete"])
+        self.assertTrue(snapshot["complete"])
         self.assertEqual(snapshot["rates"][0]["rate_code"], "sku")
 
     def test_partial_history_marks_incomplete_data_quality(self):

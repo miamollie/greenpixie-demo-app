@@ -141,9 +141,7 @@ def request_json(url, token):
             time.sleep(2 ** attempt)
 
 
-def fetch_rate_card(token, rows_file, max_records=750_000, allow_incomplete=False):
-    if max_records < 1:
-        raise ValueError("Maximum Greenpixie rate-card records must be positive")
+def fetch_rate_card(token, rows_file):
     query = urlencode({"limit": "1000", "line_item_product_code": "AmazonEC2"})
     next_url = "%s/v1/ratecards/cloud/aws/full?%s" % (API_ROOT, query)
     seen = set()
@@ -166,15 +164,6 @@ def fetch_rate_card(token, rows_file, max_records=750_000, allow_incomplete=Fals
         page_count += 1
         page_record_count = 0
         for values in page_records(page):
-            if fetched_record_count >= max_records:
-                if not allow_incomplete:
-                    raise RuntimeError(
-                        "Greenpixie rate card exceeded the configured limit of %d records; "
-                        "no snapshot was published"
-                        % max_records
-                    )
-                complete = False
-                break
             fetched_record_count += 1
             result = normalize_rate_record(values)
             if result is None:
@@ -191,15 +180,7 @@ def fetch_rate_card(token, rows_file, max_records=750_000, allow_incomplete=Fals
             record_count += 1
             page_record_count += 1
         next_link = (page.get("links") or {}).get("next")
-        if complete and fetched_record_count >= max_records and next_link:
-            if not allow_incomplete:
-                raise RuntimeError(
-                    "Greenpixie rate card exceeded the configured limit of %d records; "
-                    "no snapshot was published"
-                    % max_records
-                )
-            complete = False
-        next_url = urljoin(API_ROOT, next_link) if next_link and complete else None
+        next_url = urljoin(API_ROOT, next_link) if next_link else None
         print(json.dumps({
             "event": "greenpixie_rate_card_page_processed",
             "page": page_count,
@@ -225,7 +206,6 @@ def write_snapshot(
     version,
     complete=True,
     rate_count=None,
-    max_records=None,
 ):
     header = json.dumps({
         "period": period,
@@ -233,7 +213,6 @@ def write_snapshot(
         "version": version,
         "complete": complete,
         "rate_count": rate_count,
-        "record_limit": max_records,
     }, separators=(",", ":")).encode("utf-8")
     snapshot_file.write(header[:-1] + b',"rates":')
     rate_rows_file.seek(0)
@@ -262,8 +241,6 @@ def main():
     args = job_arguments(sys.argv)
     required = {
         "GREENPIXIE_SECRET_ARN",
-        "MAX_RATE_CARD_RECORDS",
-        "ALLOW_INCOMPLETE_RATE_CARD",
         "RATE_CARD_BUCKET",
         "RATE_CARD_PREFIX",
     }
@@ -275,8 +252,6 @@ def main():
         "secretsmanager", region_name=secret_region(secret_arn)
     )
     token = read_api_key(secrets_client, secret_arn)
-    max_records = int(args["MAX_RATE_CARD_RECORDS"])
-    allow_incomplete = args["ALLOW_INCOMPLETE_RATE_CARD"].lower() == "true"
     period = previous_month()
     captured_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     snapshot_time = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -284,9 +259,7 @@ def main():
         args["RATE_CARD_PREFIX"].strip("/"), period, snapshot_time
     )
     with tempfile.TemporaryFile(mode="w+b") as rate_rows_file:
-        rate_count, version, complete = fetch_rate_card(
-            token, rate_rows_file, max_records, allow_incomplete
-        )
+        rate_count, version, complete = fetch_rate_card(token, rate_rows_file)
         with tempfile.TemporaryFile(mode="w+b") as snapshot_file:
             write_snapshot(
                 rate_rows_file,
@@ -296,7 +269,6 @@ def main():
                 version,
                 complete,
                 rate_count,
-                max_records,
             )
             boto3.client("s3").put_object(
                 Bucket=args["RATE_CARD_BUCKET"],
@@ -308,7 +280,6 @@ def main():
         "period": period,
         "rate_card_version": version,
         "rate_count": rate_count,
-        "max_rate_card_records": max_records,
         "complete": complete,
         "snapshot_key": key,
     }))

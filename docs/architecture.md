@@ -69,13 +69,12 @@ Current processing boundaries:
 | --------------------------------------- | ----------------: |
 | Rate-card snapshot capacity             |        0.0625 DPU |
 | Rate-card snapshot timeout              |        60 minutes |
-| Rate-card snapshot maximum              |      750,000 rows |
 | CUR transform capacity                  |  2 `G.1X` workers |
 | CUR transform timeout                   |        30 minutes |
 | Default combined compressed-input limit |            64 MiB |
 | Processing unit                         | One billing month |
 
-`CUR_MAX_BYTES` can be used to change the input-size limit. The API snapshot is versioned so transform runs can be replayed against the same factors. For the current end-to-end smoke test, `ALLOW_INCOMPLETE_RATE_CARD` is enabled: when Greenpixie exceeds the 750,000-record cap, the snapshot and transform continue with available rows. Unmatched CUR rows are excluded, and the output `data_quality` field and methodology identify the result as partial. Turn the flag off in the snapshot job arguments after testing to restore fail-fast behavior. Only the join uses Spark; the API fetch stays on the lower-capacity Python Shell runtime.
+`CUR_MAX_BYTES` can be used to change the input-size limit. The API snapshot is versioned so transform runs can be replayed against the same factors. The rate-card snapshot follows all API pages and does not discard rows at a fixed record count. Only the join uses Spark; the API fetch stays on the lower-capacity Python Shell runtime.
 
 Lines without a rate code are skipped. A coded line without a matching Greenpixie factor fails the run rather than silently publishing an incomplete estimate.
 
