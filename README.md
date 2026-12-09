@@ -40,7 +40,7 @@ A processing pipeline joins the datasets, calculates emissions and produces a JS
 
 ```text
 AWS CUR ──────────────┐
-                      ├──> Processing Lambda ──> emissions.json ──> Dashboard
+                      ├──> Processing with AWS Glue ──> emissions.json ──> Dashboard
 Greenpixie Rate Card ─┘
 ```
 

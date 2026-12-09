@@ -122,10 +122,11 @@
           </div>
         </div>
         <p class="notes-copy">
-          Each month, a Lambda joins AWS CUR billing data with Greenpixie rate
-          card data from its
-          <a href="https://greenpixie.com/docs/guides/enrich-cur-api">API</a>,
-          then publishes emissions totals for this graph.
+          Each month, an AWS Glue workflow snapshots Greenpixie rate-card data
+          from its
+          <a href="https://greenpixie.com/docs/guides/enrich-cur-api">API</a>
+          and joins it with AWS CUR billing data, then publishes emissions
+          totals for this graph.
         </p>
         <div class="data-flow" aria-label="Monthly data flow">
           <span class="flow-step"
@@ -137,7 +138,7 @@
           >
           <span class="flow-arrow" aria-hidden="true">→</span>
           <span class="flow-step"
-            ><span class="flow-number">03</span> Lambda joins data</span
+            ><span class="flow-number">03</span> AWS Glue joins data</span
           >
           <span class="flow-arrow" aria-hidden="true">→</span>
           <span class="flow-step"

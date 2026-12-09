@@ -1,4 +1,5 @@
 {
+  "vale.vocabPath": "GreenOps",
   "chat.tools.terminal.autoApprove": {
     "npm run test:processing": true
   }
