@@ -1,8 +1,5 @@
 import json
-import math
-import shutil
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
@@ -22,64 +19,7 @@ def previous_month(now=None):
     return "%04d-%02d" % (year, month)
 
 
-def normalize_rate_record(values):
-    rate_code = str(values.get("rate_code") or "").strip()
-    pricing_unit = str(values.get("pricing_unit") or "").strip()
-    if not rate_code or not pricing_unit:
-        return None
-    factor = values.get("total_tonnes_co2e_per_pricing_unit")
-    try:
-        factor_number = float(factor) if factor is not None else None
-    except (TypeError, ValueError):
-        factor_number = None
-    if factor_number is not None and not math.isfinite(factor_number):
-        factor_number = None
-    return {
-        "rate_code": rate_code,
-        "pricing_unit": pricing_unit,
-        "total_tonnes_co2e_per_pricing_unit": (
-            str(factor_number) if factor_number is not None else None
-        ),
-    }, (rate_code, pricing_unit), values.get("version")
-
-
-def normalize_rate_records(records):
-    normalized = []
-    seen = set()
-    versions = set()
-    for record in records:
-        values = record.asDict(recursive=True) if hasattr(record, "asDict") else record
-        result = normalize_rate_record(values)
-        if result is None:
-            continue
-        normalized_record, key, version = result
-        if key in seen:
-            raise ValueError("Duplicate Greenpixie rate card key: %s/%s" % key)
-        seen.add(key)
-        if version:
-            versions.add(str(version))
-        normalized.append(normalized_record)
-    if not normalized:
-        raise ValueError("Greenpixie returned no rate-code rows")
-    if len(versions) > 1:
-        raise ValueError("Greenpixie rate-card pages returned mixed versions")
-    return normalized, next(iter(versions), "unknown")
-
-
-def page_records(page):
-    columns = page.get("columns") or []
-    for row in page.get("records") or []:
-        if isinstance(row, dict):
-            record = row.copy()
-        elif isinstance(row, list):
-            record = dict(zip(columns, row))
-        else:
-            continue
-        if page.get("version") and not record.get("version"):
-            record["version"] = page["version"]
-        yield record
-
-
+# Only necessary right now because the secret is in a different region
 def secret_region(secret_arn):
     arn_parts = secret_arn.split(":", 5)
     if (
@@ -120,7 +60,7 @@ def request_json(url, token):
     for attempt in range(MAX_API_RETRIES):
         try:
             with urlopen(request, timeout=30) as response:
-                return json.loads(response.read().decode("utf-8"))
+                return response.read()
         except HTTPError as error:
             if error.code != 429 and error.code < 500:
                 raise RuntimeError("Greenpixie API returned HTTP %s" % error.code)
@@ -141,17 +81,16 @@ def request_json(url, token):
             time.sleep(2 ** attempt)
 
 
-def fetch_rate_card(token, rows_file):
-    query = urlencode({"limit": "1000", "line_item_product_code": "AmazonEC2"})
+def fetch_rate_card(token, s3, bucket, prefix, period):
+    query = urlencode({
+        "limit": "1000",
+        "region": "us-east-1",
+        "line_item_product_code": "AmazonEC2",
+    })
     next_url = "%s/v1/ratecards/cloud/aws/full?%s" % (API_ROOT, query)
-    seen = set()
-    versions = set()
-    record_count = 0
-    fetched_record_count = 0
-    complete = True
-    rows_file.write(b"[")
     last_request_at = 0.0
     page_count = 0
+    fetch_prefix = "%s/period=%s" % (prefix.strip("/"), period)
     while next_url:
         parsed = urlparse(next_url)
         if parsed.scheme != "https" or parsed.hostname != "api.greenpixie.com":
@@ -159,67 +98,37 @@ def fetch_rate_card(token, rows_file):
         wait_seconds = last_request_at + API_INTERVAL_SECONDS - time.monotonic()
         if wait_seconds > 0:
             time.sleep(wait_seconds)
-        page = request_json(next_url, token)
+        page_body = request_json(next_url, token)
+        page = json.loads(page_body.decode("utf-8"))
         last_request_at = time.monotonic()
         page_count += 1
-        page_record_count = 0
-        for values in page_records(page):
-            fetched_record_count += 1
-            result = normalize_rate_record(values)
-            if result is None:
-                continue
-            record, key, version = result
-            if key in seen:
-                raise ValueError("Duplicate Greenpixie rate card key: %s/%s" % key)
-            seen.add(key)
-            if version:
-                versions.add(str(version))
-            if record_count:
-                rows_file.write(b",")
-            rows_file.write(json.dumps(record, separators=(",", ":")).encode("utf-8"))
-            record_count += 1
-            page_record_count += 1
+        page_key = "%s/page-%06d.json" % (fetch_prefix, page_count)
+        s3.put_object(
+            Bucket=bucket,
+            Key=page_key,
+            Body=page_body,
+            ContentType="application/json",
+        )
         next_link = (page.get("links") or {}).get("next")
         next_url = urljoin(API_ROOT, next_link) if next_link else None
         print(json.dumps({
-            "event": "greenpixie_rate_card_page_processed",
+            "event": "greenpixie_rate_card_page_fetched",
             "page": page_count,
-            "page_record_count": page_record_count,
-            "total_record_count": fetched_record_count,
+            "s3_key": page_key,
             "has_next_page": bool(next_link),
-            "complete": complete,
         }))
-    if not record_count:
-        raise ValueError("Greenpixie returned no rate-code rows")
-    if len(versions) > 1:
-        raise ValueError("Greenpixie rate-card pages returned mixed versions")
-    rows_file.write(b"]")
-    rows_file.flush()
-    return record_count, next(iter(versions), "unknown"), complete
-
-
-def write_snapshot(
-    rate_rows_file,
-    snapshot_file,
-    period,
-    captured_at,
-    version,
-    complete=True,
-    rate_count=None,
-):
-    header = json.dumps({
+    marker_key = "%s/_SUCCESS.json" % fetch_prefix
+    marker = json.dumps({
         "period": period,
-        "captured_at": captured_at,
-        "version": version,
-        "complete": complete,
-        "rate_count": rate_count,
+        "page_count": page_count,
     }, separators=(",", ":")).encode("utf-8")
-    snapshot_file.write(header[:-1] + b',"rates":')
-    rate_rows_file.seek(0)
-    shutil.copyfileobj(rate_rows_file, snapshot_file, 1024 * 1024)
-    snapshot_file.write(b"}")
-    snapshot_file.flush()
-    snapshot_file.seek(0)
+    s3.put_object(
+        Bucket=bucket,
+        Key=marker_key,
+        Body=marker,
+        ContentType="application/json",
+    )
+    return page_count, fetch_prefix
 
 
 def job_arguments(argv):
@@ -253,35 +162,17 @@ def main():
     )
     token = read_api_key(secrets_client, secret_arn)
     period = previous_month()
-    captured_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    snapshot_time = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    key = "%s/period=%s/snapshot-%s.json" % (
-        args["RATE_CARD_PREFIX"].strip("/"), period, snapshot_time
+    page_count, fetch_prefix = fetch_rate_card(
+        token,
+        boto3.client("s3"),
+        args["RATE_CARD_BUCKET"],
+        args["RATE_CARD_PREFIX"],
+        period,
     )
-    with tempfile.TemporaryFile(mode="w+b") as rate_rows_file:
-        rate_count, version, complete = fetch_rate_card(token, rate_rows_file)
-        with tempfile.TemporaryFile(mode="w+b") as snapshot_file:
-            write_snapshot(
-                rate_rows_file,
-                snapshot_file,
-                period,
-                captured_at,
-                version,
-                complete,
-                rate_count,
-            )
-            boto3.client("s3").put_object(
-                Bucket=args["RATE_CARD_BUCKET"],
-                Key=key,
-                Body=snapshot_file,
-                ContentType="application/json",
-            )
     print(json.dumps({
         "period": period,
-        "rate_card_version": version,
-        "rate_count": rate_count,
-        "complete": complete,
-        "snapshot_key": key,
+        "page_count": page_count,
+        "fetch_prefix": fetch_prefix,
     }))
 
 

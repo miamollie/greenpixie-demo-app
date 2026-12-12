@@ -12,6 +12,76 @@ def previous_month(now=None):
     return "%04d-%02d" % (year, month)
 
 
+def page_records(page):
+    columns = page.get("columns") or []
+    for row in page.get("records") or []:
+        if isinstance(row, dict):
+            record = row.copy()
+        elif isinstance(row, list):
+            record = dict(zip(columns, row))
+        else:
+            continue
+        if page.get("version") and not record.get("version"):
+            record["version"] = page["version"]
+        yield record
+
+
+def normalize_rate_record(values):
+    rate_code = str(values.get("rate_code") or "").strip()
+    pricing_unit = str(values.get("pricing_unit") or "").strip()
+    if not rate_code or not pricing_unit:
+        return None
+    factor = values.get("total_tonnes_co2e_per_pricing_unit")
+    try:
+        factor_number = float(factor) if factor is not None else None
+    except (TypeError, ValueError):
+        factor_number = None
+    if factor_number is not None and not math.isfinite(factor_number):
+        factor_number = None
+    return {
+        "rate_code": rate_code,
+        "pricing_unit": pricing_unit,
+        "total_tonnes_co2e_per_pricing_unit": (
+            str(factor_number) if factor_number is not None else None
+        ),
+    }, (rate_code, pricing_unit), values.get("version")
+
+
+def normalize_rate_records(records):
+    normalized = []
+    seen = set()
+    versions = set()
+    for values in records:
+        result = normalize_rate_record(values)
+        if result is None:
+            continue
+        normalized_record, key, version = result
+        if key in seen:
+            raise ValueError("Duplicate Greenpixie rate card key: %s/%s" % key)
+        seen.add(key)
+        if version:
+            versions.add(str(version))
+        normalized.append(normalized_record)
+    if not normalized:
+        raise ValueError("Greenpixie returned no rate-code rows")
+    if len(versions) > 1:
+        raise ValueError("Greenpixie rate-card pages returned mixed versions")
+    return normalized, next(iter(versions), "unknown")
+
+
+def latest_successful_fetch(keys):
+    markers = [key for key in keys if key.endswith("/_SUCCESS.json")]
+    if not markers:
+        return None
+    month_markers = [
+        marker for marker in markers
+        if marker.rsplit("/", 2)[-2].startswith("period=")
+    ]
+    if month_markers:
+        return max(marker.rsplit("/", 1)[0] for marker in month_markers)
+    return max(marker.rsplit("/", 1)[0] for marker in markers)
+
+
 def calculate_rows(rows, rates):
     totals = {}
     unmatched = set()
@@ -113,6 +183,7 @@ def main():
         "CUR_PREFIX",
         "MAX_CUR_BYTES",
         "EMISSIONS_BUCKET",
+        "RATE_CARD_BUCKET",
         "RATE_CARD_PREFIX",
     ])
     context = GlueContext(SparkContext.getOrCreate())
@@ -123,21 +194,38 @@ def main():
     s3 = boto3.client("s3")
 
     rate_prefix = "%s/period=%s/" % (args["RATE_CARD_PREFIX"].strip("/"), period)
-    snapshots = []
+    rate_keys = []
     for page in s3.get_paginator("list_objects_v2").paginate(
-        Bucket=args["EMISSIONS_BUCKET"], Prefix=rate_prefix
+        Bucket=args["RATE_CARD_BUCKET"], Prefix=rate_prefix
     ):
-        snapshots.extend(
+        rate_keys.extend(
             item["Key"]
             for item in page.get("Contents", [])
-            if item["Key"].endswith(".json")
         )
-    if not snapshots:
-        raise ValueError("No Greenpixie rate-card snapshot found under %s" % rate_prefix)
-    snapshot_key = max(snapshots)
-    snapshot = json.loads(
-        s3.get_object(Bucket=args["EMISSIONS_BUCKET"], Key=snapshot_key)["Body"].read()
+    fetch_prefix = latest_successful_fetch(rate_keys)
+    if not fetch_prefix:
+        raise ValueError("No completed Greenpixie rate-card fetch found under %s" % rate_prefix)
+    marker_key = "%s/_SUCCESS.json" % fetch_prefix
+    marker = json.loads(
+        s3.get_object(Bucket=args["RATE_CARD_BUCKET"], Key=marker_key)["Body"].read()
     )
+    page_count = marker.get("page_count")
+    if not isinstance(page_count, int) or page_count < 1:
+        raise ValueError("Greenpixie rate-card success marker has an invalid page count")
+    page_keys = [
+        "%s/page-%06d.json" % (fetch_prefix, page_number)
+        for page_number in range(1, page_count + 1)
+    ]
+    if not set(page_keys).issubset(rate_keys):
+        raise ValueError("Greenpixie rate-card fetch is missing one or more page objects")
+    raw_rate_records = []
+    for page_key in page_keys:
+        raw_page = json.loads(
+            s3.get_object(Bucket=args["RATE_CARD_BUCKET"], Key=page_key)["Body"].read()
+        )
+        raw_rate_records.extend(page_records(raw_page))
+    rate_rows, rate_version = normalize_rate_records(raw_rate_records)
+    snapshot = {"version": rate_version, "complete": True, "rates": rate_rows}
     schema = StructType([
         StructField("rate_code", StringType(), True),
         StructField("pricing_unit", StringType(), True),
@@ -271,7 +359,7 @@ def main():
     )
     print(json.dumps({
         "period": period,
-        "snapshot": snapshot_key,
+        "rate_card_fetch": fetch_prefix,
         "compressed_cur_bytes": compressed_bytes,
         "services": len(totals),
         "rate_card_complete": rate_card_complete,

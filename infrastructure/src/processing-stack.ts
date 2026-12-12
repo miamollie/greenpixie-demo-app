@@ -2,6 +2,7 @@ import * as path from "node:path";
 import * as cdk from "aws-cdk-lib";
 import * as glue from "aws-cdk-lib/aws-glue";
 import * as iam from "aws-cdk-lib/aws-iam";
+import * as s3 from "aws-cdk-lib/aws-s3";
 import * as s3assets from "aws-cdk-lib/aws-s3-assets";
 import { Construct } from "constructs";
 
@@ -14,7 +15,7 @@ export interface CarbonProcessingStackProps extends cdk.StackProps {
   enableMonthlySchedule: boolean;
 }
 
-const RATE_CARD_PREFIX = "data/greenpixie/rate-cards";
+const RATE_CARD_PREFIX = "raw/greenpixie/rate-cards";
 
 export class CarbonProcessingStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: CarbonProcessingStackProps) {
@@ -28,6 +29,14 @@ export class CarbonProcessingStack extends cdk.Stack {
       greenpixieSecretArn,
       enableMonthlySchedule,
     } = props;
+
+    const rateCardBucket = new s3.Bucket(this, "GreenpixieRawDataBucket", {
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+      versioned: true,
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
 
     const snapshotScript = new s3assets.Asset(this, "RateCardSnapshotScript", {
       path: path.resolve(__dirname, "../src/glue/extract_rate_card.py"),
@@ -47,9 +56,7 @@ export class CarbonProcessingStack extends cdk.Stack {
     snapshotRole.addToPolicy(
       new iam.PolicyStatement({
         actions: ["s3:PutObject"],
-        resources: [
-          `arn:${this.partition}:s3:::${emissionsBucketName}/${RATE_CARD_PREFIX}/*`,
-        ],
+        resources: [`${rateCardBucket.bucketArn}/${RATE_CARD_PREFIX}/*`],
       }),
     );
 
@@ -72,7 +79,7 @@ export class CarbonProcessingStack extends cdk.Stack {
     transformRole.addToPolicy(
       new iam.PolicyStatement({
         actions: ["s3:ListBucket"],
-        resources: [emissionsArn],
+        resources: [rateCardBucket.bucketArn],
         conditions: {
           StringLike: { "s3:prefix": [`${RATE_CARD_PREFIX}/*`] },
         },
@@ -81,10 +88,13 @@ export class CarbonProcessingStack extends cdk.Stack {
     transformRole.addToPolicy(
       new iam.PolicyStatement({
         actions: ["s3:GetObject"],
-        resources: [
-          `${emissionsArn}/${RATE_CARD_PREFIX}/*`,
-          `${emissionsArn}/data/emissions.json`,
-        ],
+        resources: [`${rateCardBucket.bucketArn}/${RATE_CARD_PREFIX}/*`],
+      }),
+    );
+    transformRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject"],
+        resources: [`${emissionsArn}/data/emissions.json`],
       }),
     );
     transformRole.addToPolicy(
@@ -97,7 +107,7 @@ export class CarbonProcessingStack extends cdk.Stack {
     const workflow = new glue.CfnWorkflow(this, "MonthlyProcessingWorkflow", {
       name: `${this.stackName}-monthly-processing`,
       description:
-        "Snapshot the Greenpixie rate card, then join it with monthly CUR data.",
+        "Fetch Greenpixie API pages to S3, then join them with monthly CUR data.",
       maxConcurrentRuns: 1,
     });
 
@@ -116,7 +126,7 @@ export class CarbonProcessingStack extends cdk.Stack {
       defaultArguments: {
         "--job-language": "python",
         "--GREENPIXIE_SECRET_ARN": greenpixieSecretArn,
-        "--RATE_CARD_BUCKET": emissionsBucketName,
+        "--RATE_CARD_BUCKET": rateCardBucket.bucketName,
         "--RATE_CARD_PREFIX": RATE_CARD_PREFIX,
       },
     });
@@ -139,6 +149,7 @@ export class CarbonProcessingStack extends cdk.Stack {
         "--CUR_PREFIX": curDataPrefix,
         "--MAX_CUR_BYTES": maxCurBytes,
         "--EMISSIONS_BUCKET": emissionsBucketName,
+        "--RATE_CARD_BUCKET": rateCardBucket.bucketName,
         "--RATE_CARD_PREFIX": RATE_CARD_PREFIX,
       },
     });
@@ -182,6 +193,9 @@ export class CarbonProcessingStack extends cdk.Stack {
 
     new cdk.CfnOutput(this, "ProcessingWorkflowName", {
       value: workflow.ref,
+    });
+    new cdk.CfnOutput(this, "RateCardRawBucketName", {
+      value: rateCardBucket.bucketName,
     });
     new cdk.CfnOutput(this, "ProcessingStartTriggerName", {
       value: `${this.stackName}-start-processing`,

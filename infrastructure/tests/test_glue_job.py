@@ -1,18 +1,23 @@
 import json
 import unittest
 from datetime import datetime, timezone
-from io import BytesIO
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 from unittest.mock import patch
 
 from extract_rate_card import (
     fetch_rate_card,
-    normalize_rate_records,
-    page_records,
     read_api_key,
     secret_region,
-    write_snapshot,
 )
-from transform_glue import calculate_rows, merge_history, previous_month
+from transform_glue import (
+    calculate_rows,
+    latest_successful_fetch,
+    merge_history,
+    normalize_rate_records,
+    page_records,
+    previous_month,
+)
 
 
 class GlueJobTests(unittest.TestCase):
@@ -82,7 +87,7 @@ class GlueJobTests(unittest.TestCase):
 
     def test_rate_card_fetch_follows_next_link_and_normalizes_pages(self):
         pages = [
-            {
+            json.dumps({
                 "version": "meth-v6",
                 "records": [{
                     "rate_code": "first",
@@ -90,49 +95,96 @@ class GlueJobTests(unittest.TestCase):
                     "total_tonnes_co2e_per_pricing_unit": "0.1",
                 }],
                 "links": {"next": "/v1/ratecards/page/2"},
-            },
-            {
+            }, separators=(",", ":")).encode("utf-8"),
+            json.dumps({
                 "columns": [
                     "rate_code",
                     "pricing_unit",
                     "total_tonnes_co2e_per_pricing_unit",
                 ],
                 "records": [["second", "Hrs", "0.2"]],
-            },
+            }, separators=(",", ":")).encode("utf-8"),
         ]
-        rate_rows_file = BytesIO()
+
+        class S3Client:
+            def __init__(self):
+                self.objects = {}
+
+            def put_object(self, Bucket, Key, Body, ContentType):
+                self.objects[Key] = Body
+
+        s3 = S3Client()
         with patch("extract_rate_card.request_json", side_effect=pages) as request:
             with patch("extract_rate_card.time.sleep"):
-                record_count, version, complete = fetch_rate_card(
-                    "Bearer test-token", rate_rows_file
+                page_count, fetch_prefix = fetch_rate_card(
+                    "Bearer test-token",
+                    s3,
+                    "raw-bucket",
+                    "raw/greenpixie/rate-cards",
+                    "2026-11",
                 )
 
-        rate_rows_file.seek(0)
-        records = json.loads(rate_rows_file.read())
-        self.assertEqual(record_count, 2)
-        self.assertEqual(version, "meth-v6")
-        self.assertTrue(complete)
-        self.assertEqual([row["rate_code"] for row in records], ["first", "second"])
+        self.assertEqual(page_count, 2)
+        self.assertEqual(fetch_prefix, "raw/greenpixie/rate-cards/period=2026-11")
+        self.assertEqual(s3.objects[fetch_prefix + "/page-000001.json"], pages[0])
+        self.assertEqual(s3.objects[fetch_prefix + "/page-000002.json"], pages[1])
+        self.assertEqual(
+            json.loads(s3.objects[fetch_prefix + "/_SUCCESS.json"])["page_count"],
+            2,
+        )
+        initial_query = parse_qs(urlparse(request.call_args_list[0].args[0]).query)
+        self.assertEqual(initial_query["region"], ["us-east-1"])
+        self.assertEqual(initial_query["line_item_product_code"], ["AmazonEC2"])
         self.assertEqual(request.call_count, 2)
         self.assertTrue(request.call_args_list[1].args[0].endswith("/v1/ratecards/page/2"))
 
-    def test_snapshot_stream_composes_valid_json(self):
-        rates_file = BytesIO(b'[{"rate_code":"sku","pricing_unit":"Hrs"}]')
-        snapshot_file = BytesIO()
-        write_snapshot(
-            rates_file,
-            snapshot_file,
-            "2026-11",
-            "2026-12-08T00:00:00Z",
-            "meth-v6",
-            complete=True,
-            rate_count=1,
+    def test_rate_card_retry_overwrites_month_and_new_month_uses_new_keys(self):
+        first_page = b'{"records":[{"rate_code":"old"}]}'
+        retry_page = b'{"records":[{"rate_code":"new"}]}'
+        next_month_page = b'{"records":[{"rate_code":"next-month"}]}'
+
+        class S3Client:
+            def __init__(self):
+                self.objects = {}
+
+            def put_object(self, Bucket, Key, Body, ContentType):
+                self.objects[Key] = Body
+
+        s3 = S3Client()
+        with patch(
+            "extract_rate_card.request_json",
+            side_effect=[first_page, retry_page, next_month_page],
+        ):
+            with patch("extract_rate_card.time.sleep"):
+                november_prefix = fetch_rate_card(
+                    "Bearer test-token", s3, "raw-bucket", "raw/rates", "2026-11"
+                )[1]
+                retry_prefix = fetch_rate_card(
+                    "Bearer test-token", s3, "raw-bucket", "raw/rates", "2026-11"
+                )[1]
+                december_prefix = fetch_rate_card(
+                    "Bearer test-token", s3, "raw-bucket", "raw/rates", "2026-12"
+                )[1]
+
+        november_page = november_prefix + "/page-000001.json"
+        december_page = december_prefix + "/page-000001.json"
+        self.assertEqual(retry_prefix, november_prefix)
+        self.assertNotEqual(december_prefix, november_prefix)
+        self.assertEqual(s3.objects[november_page], retry_page)
+        self.assertEqual(s3.objects[december_page], next_month_page)
+
+    def test_latest_successful_fetch_ignores_partial_fetches(self):
+        selected = latest_successful_fetch([
+            "rate-cards/period=2026-11/fetch_id=20261208T000000000000Z/page-000001.json",
+            "rate-cards/period=2026-11/fetch_id=20261208T000000000000Z/_SUCCESS.json",
+            "rate-cards/period=2026-11/fetch_id=20261209T000000000000Z/page-000001.json",
+            "rate-cards/period=2026-11/page-000001.json",
+            "rate-cards/period=2026-11/_SUCCESS.json",
+        ])
+        self.assertEqual(
+            selected,
+            "rate-cards/period=2026-11",
         )
-        snapshot = json.loads(snapshot_file.getvalue())
-        self.assertEqual(snapshot["period"], "2026-11")
-        self.assertEqual(snapshot["version"], "meth-v6")
-        self.assertTrue(snapshot["complete"])
-        self.assertEqual(snapshot["rates"][0]["rate_code"], "sku")
 
     def test_partial_history_marks_incomplete_data_quality(self):
         merged = merge_history(
