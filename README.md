@@ -1,3 +1,5 @@
+A two-stage AWS Glue pipeline fetches the Greenpixie rate-card API pages into S3, then joins those raw pages with CUR data and produces a JSON file for the dashboard.
+
 # Carbon Visualiser 🌱
 
 A little experiment in making cloud carbon emissions more visible.
@@ -36,12 +38,12 @@ The application brings together two data sources:
 1. **AWS Cost and Usage Report (CUR)** — information about the cloud services and resources your account uses.
 2. **Greenpixie rate-card data** — emissions factors associated with that cloud usage.
 
-A processing pipeline joins the datasets, calculates emissions and produces a JSON file for the dashboard.
+A two-stage AWS Glue pipeline fetches Greenpixie rate-card API pages into S3, then joins those raw pages with CUR data and produces a JSON file for the dashboard.
 
 ```text
-AWS CUR ──────────────┐
-                      ├──> Processing with AWS Glue ──> emissions.json ──> Dashboard
-Greenpixie Rate Card ─┘
+Greenpixie API ──> Glue Python Shell ──> Raw rate-card pages in S3 ──┐
+                                                                     ├──> Glue Spark transform ──> emissions.json ──> Dashboard
+AWS CUR ────────────────────────────────────────────────────────────┘
 ```
 
 The dashboard currently shows emissions trends over time, broken down by service.
@@ -68,12 +70,18 @@ You'll need an AWS account, AWS CLI credentials, Node.js/npm and a Greenpixie AP
 The project uses:
 
 - **AWS CDK** to define and deploy the infrastructure.
-- **AWS Lambda** to process usage data and calculate emissions.
+- **AWS Glue** to fetch rate-card pages, join them with CUR data and calculate emissions.
 - **Amazon S3** to store source data and generated emissions data.
 - **Amazon CloudFront** to serve the dashboard.
 - **HTML, CSS and JavaScript** for the visualisation, using [uPlot](https://github.com/leeoniya/uPlot).
 
 The implementation is deliberately lightweight, with a couple of interesting trade-offs around data processing, scalability, and reproducibility.
+
+AWS Glue is a managed serverless service: job compute starts when a run begins and stops when it finishes. For this monthly pipeline, that avoids keeping dedicated processing servers idle between runs, which is compatible with green software practices. Right-sizing jobs and running them only when needed still matter; serverless alone does not guarantee lower environmental impact.
+
+Raw Greenpixie API pages are stored under month-specific S3 keys. Retrying a month overwrites the current page objects; a new month uses a separate prefix. The raw bucket is versioned, so overwritten objects retain their previous versions. Outside a demo, configure S3 lifecycle rules to expire raw data and noncurrent versions after the required retention period, or transition them to a lower-cost storage class, to keep storage costs down.
+
+The processing stack is deployed in `us-east-1` because the AWS Glue features used by this pipeline were not available in `eu-north-1`. The visualisation stack remains deployed in `eu-north-1`; this regional split reflects service availability, not a sustainability optimization.
 
 For the reasoning behind the architecture and what a more production-oriented implementation might look like, see [Architecture and design decisions](./docs/architecture.md).
 

@@ -284,7 +284,7 @@ in `infrastructure/.env`.
 The application is deployed as two independent CDK stacks:
 
 - **Site stack** — deploys the dashboard and creates the emissions-data bucket.
-- **Processing stack** — deploys the rate-card snapshot job, CUR transform job, and workflow triggers.
+- **Processing stack** — deploys the rate-card page fetch job, CUR transform job, and workflow triggers.
 
 Deploy the site first because the processing stack needs the emissions-data bucket created by the site stack.
 
@@ -439,7 +439,7 @@ Check these things in order:
 3. **Does `emissions.json` exist in the emissions-data bucket?**
 4. **Is the website pointing at the same emissions-data bucket created during the site deployment?**
 
-The snapshot and transform jobs' CloudWatch logs are the next place to look if a workflow run fails.
+The rate-card fetch and transform jobs' CloudWatch logs are the next place to look if a workflow run fails.
 
 ---
 
@@ -486,9 +486,9 @@ The scheduled job runs on the **4th of each month**, after Greenpixie's previous
 
 Each workflow run:
 
-1. reads the Greenpixie rate card over HTTPS in the Glue snapshot job
-2. stores a timestamped rate-card snapshot in the emissions-data bucket
-3. starts the transform job after the snapshot succeeds
+1. fetches Greenpixie API pages over HTTPS in the Glue fetch job
+2. stores each unmodified page in the processing stack's raw-data bucket
+3. starts the transform job after all pages are stored
 4. reads CUR files through Glue's S3 source
 5. joins usage data with emissions factors and aggregates emissions
 6. writes `data/emissions.json` to the emissions-data bucket
@@ -519,7 +519,7 @@ Check that:
 - the files are under `/data/BILLING_PERIOD=YYYY-MM/`
 - the `BILLING_PERIOD` directory matches the previous UTC calendar month
 
-### The snapshot job cannot access Greenpixie
+### The rate-card fetch job cannot access Greenpixie
 
 Check that:
 
@@ -527,11 +527,12 @@ Check that:
 - `GREENPIXIE_SECRET_ARN` points to that secret
 - the secret contains a valid Greenpixie key; JSON `{"api_key":"Bearer <API key>"}` and legacy plain-string values are both accepted
 - the snapshot job role can read the secret
+- the rate-card fetch job role can read the secret
 - the API key itself is valid
 
 ### The workflow runs but no emissions data is produced
 
-Check the rate-card snapshot and transform jobs' CloudWatch logs.
+Check the rate-card fetch and transform jobs' CloudWatch logs.
 
 In particular, verify that the CUR rows contain the pricing information required to match them to the Greenpixie rate card.
 

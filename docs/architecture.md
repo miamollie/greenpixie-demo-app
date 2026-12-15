@@ -22,22 +22,22 @@ This is enough to demonstrate the integration and explore the resulting data wit
 
 ## Architecture overview
 
-The app is split into two independently deployable AWS CDK stacks. Both default to `eu-north-1`.
+The app is split into two independently deployable AWS CDK stacks. The visualisation stack remains in `eu-north-1`. The processing stack runs in `us-east-1` because the AWS Glue features used by this pipeline were not available in `eu-north-1`. This regional split is driven by service availability, not by a sustainability optimization.
 
 ```mermaid
 flowchart LR
 
-  subgraph Processing[CarbonProcessingStack]
-    Schedule[Optional monthly Glue trigger] -. when enabled .-> Snapshot[Rate-card snapshot job]
+  subgraph Processing["CarbonProcessingStack (us-east-1)"]
+    Schedule[Optional monthly Glue trigger] -. when enabled .-> Snapshot[Rate-card page fetch job]
     Manual[Manual workflow start] --> Snapshot
     Greenpixie[Greenpixie REST API] -->|HTTPS via Python Shell| Snapshot
-    Snapshot -->|Versioned rate-card JSON| RateSnapshot[(Private emissions S3 bucket)]
-    RateSnapshot --> Transform[CUR transform job]
+    Snapshot -->|Raw API page objects| RawRates[(Private versioned raw-data S3 bucket)]
+    RawRates --> Transform[CUR transform job]
     CUR[(Configured CUR S3 bucket)] -->|Glue S3 source| Transform
-    Transform -->|data/emissions.json| RateSnapshot
+    Transform -->|data/emissions.json| EmissionsBucket[(Private emissions S3 bucket)]
   end
 
-  subgraph Visualisation[CarbonVisualiserStack]
+  subgraph Visualisation["CarbonVisualiserStack (eu-north-1)"]
     Deploy[CDK site deployment] --> SiteBucket[(Private site S3 bucket)]
     Viewer[Website visitor] --> CloudFront[CloudFront distribution]
     CloudFront -->|Default behavior| SiteBucket
@@ -51,15 +51,15 @@ flowchart LR
 
 ### `CarbonProcessingStack`
 
-The MVP uses two serverless Glue jobs coordinated by a Glue workflow. The rate-card snapshot job is Python Shell; the CUR transform is Spark. The CUR bucket and prefix are configured through `CUR_BUCKET_NAME` and `CUR_DATA_PREFIX`; the input bucket is selected and managed outside the processing stack.
+The MVP uses two serverless Glue jobs coordinated by a Glue workflow. The rate-card page fetch job is Python Shell; the CUR transform is Spark. The processing stack creates a private, versioned S3 bucket for raw Greenpixie API pages. The CUR bucket and prefix are configured through `CUR_BUCKET_NAME` and `CUR_DATA_PREFIX`; the input bucket is selected and managed outside the processing stack.
 
-The rate-card snapshot job calls Greenpixie's REST API over HTTPS using Python's standard library and reads its bearer token from Secrets Manager. It writes a timestamped JSON snapshot to the private emissions bucket under `data/greenpixie/rate-cards/period=YYYY-MM/`. The snapshot preserves the factor version used by that run. This avoids relying on Glue's Spark `rest` provider, which is not present in the deployed runtime.
+The rate-card fetch job calls Greenpixie's REST API over HTTPS using Python's standard library and reads its bearer token from Secrets Manager. It stores each unmodified response body as a separate JSON object under `raw/greenpixie/rate-cards/period=YYYY-MM/page-NNNNNN.json`. Retries for the same billing month overwrite the current page keys; each month has its own prefix. A success marker is written only after every page is stored. This avoids relying on Glue's Spark `rest` provider, which is not present in the deployed runtime.
 
-After the snapshot succeeds, the transform job reads that S3 snapshot and the previous month's CUR CSV/GZIP objects through Glue's S3 source. It joins on `pricing_rate_code` and `pricing_unit`, converts tonnes CO₂e to kg CO₂e, aggregates by service, validates the result, merges it into the existing monthly history, and publishes `data/emissions.json` for the dashboard.
+After the fetch succeeds, the transform job reads the completed page set for the previous billing month, normalizes and validates its rate records, and reads that month's CUR CSV/GZIP objects through Glue's S3 source. It joins on `pricing_rate_code` and `pricing_unit`, converts tonnes CO₂e to kg CO₂e, aggregates by service, validates the result, merges it into the existing monthly history, and publishes `data/emissions.json` for the dashboard.
 
 When `ENABLE_MONTHLY_SCHEDULE=true`, a Glue scheduled trigger starts the workflow at 08:00 UTC on the fourth of each month, after Greenpixie's previous-month rate-card refresh. The schedule trigger is omitted when this setting is false. A manual on-demand trigger is always available and runs both jobs in order.
 
-Both jobs derive the previous UTC calendar month and use it to identify CUR input and snapshot paths. The current workflow does not accept a billing period override.
+Both jobs derive the previous UTC calendar month and use it to identify CUR input and raw-page paths. The current workflow does not accept a billing period override.
 
 The MVP supports CSV and CSV/GZIP CUR data. It does not use a Glue Data Catalog, Athena, or Step Functions.
 
@@ -67,14 +67,16 @@ Current processing boundaries:
 
 | Setting                                 |             Value |
 | --------------------------------------- | ----------------: |
-| Rate-card snapshot capacity             |             1 DPU |
-| Rate-card snapshot timeout              |        90 minutes |
+| Rate-card fetch capacity                |             1 DPU |
+| Rate-card fetch timeout                 |        90 minutes |
 | CUR transform capacity                  |  4 `G.1X` workers |
 | CUR transform timeout                   |        30 minutes |
 | Default combined compressed-input limit |            64 MiB |
 | Processing unit                         | One billing month |
 
-`CUR_MAX_BYTES` can be used to change the input-size limit. The API snapshot is versioned so transform runs can be replayed against the same factors. The rate-card snapshot follows all API pages and does not discard rows at a fixed record count. Only the join uses Spark; the API fetch stays on the lower-capacity Python Shell runtime.
+`CUR_MAX_BYTES` can be used to change the input-size limit. Raw API pages are retained independently from the emissions output so transform runs can be replayed against the same source data. The rate-card fetch follows all API pages and does not discard rows at a fixed record count. Only the join uses Spark; the API fetch stays on the lower-capacity Python Shell runtime.
+
+The raw bucket is versioned, so a same-month retry replaces the current objects while retaining prior S3 versions. For deployments beyond a demo, configure lifecycle rules to expire raw data and noncurrent versions or transition them to a lower-cost storage class after the required retention period.
 
 Lines without a rate code are skipped. A coded line without a matching Greenpixie factor fails the run rather than silently publishing an incomplete estimate.
 
@@ -95,13 +97,13 @@ CloudFront serves the site from the site bucket and routes requests for `/data/e
 
 The site deployment manages only the site-assets bucket. The processing stack writes to the separate emissions bucket.
 
-This separation means the browser can retrieve the generated dataset without either S3 bucket being public. The Greenpixie API key remains in Secrets Manager and is read only by the rate-card snapshot job. Rate-card snapshots are stored in the same private emissions bucket, outside the CloudFront data path.
+This separation means the browser can retrieve the generated dataset without either S3 bucket being public. The Greenpixie API key remains in Secrets Manager and is read only by the rate-card fetch job. Raw rate-card pages are stored in a separate private bucket, outside the CloudFront data path.
 
 ## Why Two Glue Jobs?
 
-The dedicated snapshot job stores Greenpixie responses in S3; a dependent transform job combines that snapshot with CUR through Glue's S3 source. This separates API failures from CUR processing and makes the exact rate-card input auditable and reusable.
+The dedicated fetch job stores each Greenpixie response page in S3; a dependent transform job combines the completed page set with CUR through Glue's S3 source. This separates API failures from CUR processing and makes the exact rate-card input auditable and reusable.
 
-The trade-off is a small custom API client in the snapshot script. The direct HTTPS call makes pagination and retry behavior explicit, while the bearer token remains in Secrets Manager.
+The trade-off is a small custom API client in the fetch script. The direct HTTPS call makes pagination and retry behavior explicit, while the bearer token remains in Secrets Manager.
 
 ## What would change for production?
 
@@ -114,7 +116,7 @@ One possible AWS-native architecture:
 CUR files ── S3 ────┤
                     └── Athena SQL
                            │
-Greenpixie API ──> rate-card snapshot
+Greenpixie API ──> rate-card page fetch ──> raw page objects in S3
                            │
                     Step Functions
                            │
@@ -154,7 +156,7 @@ It is not needed while the monthly processing fits comfortably inside the two-jo
 
 A production implementation should preserve the inputs used to generate each result.
 
-The snapshot job retrieves the current Greenpixie rate card when it runs. Keeping each snapshot in private S3 makes it possible to reproduce historical calculations using the same emissions factors.
+The fetch job retrieves the current Greenpixie rate card when it runs. Keeping each month's raw pages in private S3 makes it possible to replay calculations against retained source data.
 
 Likewise, CUR data should be retained rather than overwritten as new exports arrive.
 
@@ -249,7 +251,7 @@ A production pipeline would benefit from more comprehensive data-quality reporti
 
 | Area          | MVP choice                                      | Why                                                              | When to reconsider                                      |
 | ------------- | ----------------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------- |
-| Processing    | Glue Python Shell snapshot + Spark transform    | Low-cost API extraction and replayable monthly factors           | The workflow grows beyond two dependent jobs            |
+| Processing    | Glue Python Shell fetch + Spark transform       | API extraction and replayable monthly source pages               | The workflow grows beyond two dependent jobs            |
 | Data query    | In-memory CSV join                              | Simple to implement and reproduce                                | Larger datasets or more complex transformations         |
 | Orchestration | Optional Glue scheduled trigger or manual start | Simple monthly processing when recurring CUR delivery is enabled | Multiple dependent or long-running stages               |
 | Storage       | S3                                              | Simple, low-cost object storage                                  | More advanced data lifecycle or analytical requirements |
