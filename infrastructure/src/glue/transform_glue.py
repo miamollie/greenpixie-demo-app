@@ -227,7 +227,11 @@ def main():
         )
         raw_rate_records.extend(page_records(raw_page))
     rate_rows, rate_version = normalize_rate_records(raw_rate_records)
-    snapshot = {"version": rate_version, "complete": True, "rates": rate_rows}
+    normalized_rate_card = {
+        "version": rate_version,
+        "complete": True,
+        "rates": rate_rows,
+    }
     schema = StructType([
         StructField("rate_code", StringType(), True),
         StructField("pricing_unit", StringType(), True),
@@ -239,7 +243,7 @@ def main():
             row.get("pricing_unit") or "unspecified",
             row.get("total_tonnes_co2e_per_pricing_unit"),
         )
-        for row in snapshot["rates"]
+        for row in normalized_rate_card["rates"]
     ]
     rates = spark.createDataFrame(rate_rows, schema).select(
         F.col("rate_code").alias("rate_code"),
@@ -305,7 +309,7 @@ def main():
         | F.isnan(F.col("usage"))
     )
     unmatched_count = unmatched.count()
-    rate_card_complete = snapshot.get("complete", True)
+    rate_card_complete = normalized_rate_card.get("complete", True)
     if unmatched_count:
         sample = unmatched.select("rate_code", "cur_unit").distinct().limit(5).collect()
         print(json.dumps({
@@ -343,7 +347,7 @@ def main():
         existing,
         period,
         totals,
-        snapshot.get("version", "unknown"),
+        normalized_rate_card.get("version", "unknown"),
         rate_card_complete=rate_card_complete,
         unmatched_cur_rows=unmatched_count,
     )
