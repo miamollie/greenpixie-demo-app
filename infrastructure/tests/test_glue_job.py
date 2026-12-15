@@ -43,8 +43,16 @@ class GlueJobTests(unittest.TestCase):
     def test_rate_card_snapshot_rejects_duplicate_join_keys(self):
         with self.assertRaisesRegex(ValueError, "Duplicate Greenpixie rate card key"):
             normalize_rate_records([
-                {"rate_code": "sku", "pricing_unit": "Hrs"},
-                {"rate_code": "sku", "pricing_unit": "Hrs"},
+                {
+                    "rate_code": "sku",
+                    "pricing_unit": "Hrs",
+                    "line_item_product_code": "AmazonEC2",
+                },
+                {
+                    "rate_code": "sku",
+                    "pricing_unit": "Hrs",
+                    "line_item_product_code": "AmazonS3",
+                },
             ])
 
     def test_api_key_accepts_json_secret_and_adds_bearer_prefix(self):
@@ -204,15 +212,15 @@ class GlueJobTests(unittest.TestCase):
         rows = [
             {
                 "pricing_rate_code": "sku",
+                "line_item_product_code": "AmazonEC2",
                 "pricing_unit": "Hrs",
                 "line_item_usage_amount": "2",
-                "line_item_product_code": "AmazonEC2",
             },
             {
                 "pricing_rate_code": "sku",
+                "line_item_product_code": "AmazonEC2",
                 "pricing_unit": "Hrs",
                 "line_item_usage_amount": "1",
-                "line_item_product_code": "AmazonEC2",
             },
         ]
         totals, matched = calculate_rows(rows, {("sku", "Hrs"): 0.0002})
@@ -223,15 +231,15 @@ class GlueJobTests(unittest.TestCase):
         rows = [
             {
                 "pricing_rate_code": "sku",
+                "line_item_product_code": "AmazonEC2",
                 "pricing_unit": "Hrs",
                 "line_item_usage_amount": "2",
-                "line_item_product_code": "AmazonEC2",
             },
             {
                 "pricing_rate_code": "unknown",
+                "line_item_product_code": "AmazonS3",
                 "pricing_unit": "Hrs",
                 "line_item_usage_amount": "3",
-                "line_item_product_code": "AmazonS3",
             },
         ]
         output = StringIO()
@@ -241,7 +249,12 @@ class GlueJobTests(unittest.TestCase):
         self.assertEqual(matched, 1)
         self.assertAlmostEqual(totals["AmazonEC2"], 0.4)
         self.assertNotIn("AmazonS3", totals)
-        self.assertEqual(json.loads(output.getvalue()), {
+        output_events = [
+            json.loads(line)
+            for line in output.getvalue().splitlines()
+            if line.startswith("{")
+        ]
+        self.assertEqual(output_events[-1], {
             "event": "unmatched_cur_rows",
             "count": 1,
             "sample": ["unknown/Hrs"],

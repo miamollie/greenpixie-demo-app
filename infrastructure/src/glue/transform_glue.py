@@ -82,27 +82,30 @@ def latest_successful_fetch(keys):
     return max(marker.rsplit("/", 1)[0] for marker in markers)
 
 
-def calculate_rows(rows, rates):
+def calculate_rows(cur_rows, gpx_rate_cards):
     totals = {}
     unmatched = set()
     matched_rows = 0
     unmatched_rows = 0
-    for row in rows:
-        rate_code = (row.get("pricing_rate_code") or "").strip()
+    for cur_row in cur_rows:
+        rate_code = (cur_row.get("pricing_rate_code") or "").strip()
         if not rate_code:
+            print("No rate code in CUR row: %s" % json.dumps(cur_row))
             continue
-        unit = (row.get("pricing_unit") or "").strip() or "unspecified"
-        factor = rates.get((rate_code, unit))
+        unit = (cur_row.get("pricing_unit") or "").strip() or "unspecified"
+        factor = gpx_rate_cards.get((rate_code, unit))
+        print("Factor for %s/%s: %s" % (rate_code, unit, factor))
         try:
-            usage = float(row.get("line_item_usage_amount") or 0)
+            usage = float(cur_row.get("line_item_usage_amount") or 0)
         except (TypeError, ValueError):
             usage = float("nan")
         if factor is None or not math.isfinite(usage):
             unmatched.add("%s/%s" % (rate_code, unit))
             unmatched_rows += 1
             continue
-        service = (row.get("line_item_product_code") or "").strip() or "Unknown"
+        service = (cur_row.get("line_item_product_code") or "").strip() or "Unknown"
         totals[service] = totals.get(service, 0.0) + usage * factor * 1000
+        print(json.dumps({"totals": totals}))
         matched_rows += 1
     if unmatched:
         print(json.dumps({
