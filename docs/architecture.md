@@ -55,7 +55,7 @@ The MVP uses two serverless Glue jobs coordinated by a Glue workflow. The rate-c
 
 The rate-card fetch job calls Greenpixie's REST API over HTTPS using Python's standard library and reads its bearer token from Secrets Manager. It stores each unmodified response body as a separate JSON object under `raw/greenpixie/rate-cards/period=YYYY-MM/page-NNNNNN.json`. Retries for the same billing month overwrite the current page keys; each month has its own prefix. A success marker is written only after every page is stored. This avoids relying on Glue's Spark `rest` provider, which is not present in the deployed runtime.
 
-After the fetch succeeds, the transform job reads the completed page set for the previous billing month, normalizes and validates its rate records, and reads that month's CUR CSV/GZIP objects through Glue's S3 source. It joins on `pricing_rate_code` and `pricing_unit`, converts tonnes CO₂e to kg CO₂e, aggregates by service, validates the result, merges it into the existing monthly history, and publishes `data/emissions.json` for the dashboard.
+After the fetch succeeds, the transform job reads the completed page set for the previous billing month, normalizes and validates its rate records, and reads that month's CUR CSV/GZIP objects through Glue's S3 source. It joins on `pricing_rate_code` and `pricing_unit`, converts tonnes CO₂e to kg CO₂e, aggregates by service, merges the result into the existing monthly history, and publishes `data/emissions.json` for the dashboard. CUR rows without a matching factor are logged to the Glue job console and excluded from the estimate; the output records the count and marks the result incomplete. The job still fails if no CUR rows can be matched, so it does not publish an empty estimate.
 
 When `ENABLE_MONTHLY_SCHEDULE=true`, a Glue scheduled trigger starts the workflow at 08:00 UTC on the fourth of each month, after Greenpixie's previous-month rate-card refresh. The schedule trigger is omitted when this setting is false. A manual on-demand trigger is always available and runs both jobs in order.
 
@@ -78,7 +78,7 @@ Current processing boundaries:
 
 The raw bucket is versioned, so a same-month retry replaces the current objects while retaining prior S3 versions. For deployments beyond a demo, configure lifecycle rules to expire raw data and noncurrent versions or transition them to a lower-cost storage class after the required retention period.
 
-Lines without a rate code are skipped. A coded line without a matching Greenpixie factor fails the run rather than silently publishing an incomplete estimate.
+Lines without a rate code are skipped. Coded lines without a matching Greenpixie factor are logged to the Glue job console and skipped. If other rows match, the job publishes their partial estimate and records the unmatched-row count in the output's data-quality metadata. If no rows match, the job fails rather than publishing an empty estimate.
 
 ### `CarbonVisualiserStack`
 
@@ -241,7 +241,7 @@ That would be a useful area to investigate in a more detailed implementation.
 
 ### Data completeness
 
-The transform job skips CUR lines without a rate code, but fails if a coded line has no corresponding Greenpixie factor.
+The transform job skips CUR lines without a rate code. Coded lines without a corresponding Greenpixie factor are logged and excluded; the output is marked incomplete with the number of unmatched rows. The job still fails if it cannot produce an estimate from any matched CUR rows.
 
 This is deliberate: publishing a partial result without making the data gap visible could be misleading.
 

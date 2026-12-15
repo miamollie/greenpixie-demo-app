@@ -86,6 +86,7 @@ def calculate_rows(rows, rates):
     totals = {}
     unmatched = set()
     matched_rows = 0
+    unmatched_rows = 0
     for row in rows:
         rate_code = (row.get("pricing_rate_code") or "").strip()
         if not rate_code:
@@ -98,16 +99,17 @@ def calculate_rows(rows, rates):
             usage = float("nan")
         if factor is None or not math.isfinite(usage):
             unmatched.add("%s/%s" % (rate_code, unit))
+            unmatched_rows += 1
             continue
         service = (row.get("line_item_product_code") or "").strip() or "Unknown"
         totals[service] = totals.get(service, 0.0) + usage * factor * 1000
         matched_rows += 1
     if unmatched:
-        sample = ", ".join(sorted(unmatched)[:5])
-        raise ValueError(
-            "%d CUR rate-code/unit keys did not match a Greenpixie factor; sample: %s"
-            % (len(unmatched), sample)
-        )
+        print(json.dumps({
+            "event": "unmatched_cur_rows",
+            "count": unmatched_rows,
+            "sample": sorted(unmatched)[:5],
+        }))
     if not matched_rows:
         raise ValueError("No CUR rows matched Greenpixie factors")
     return totals, matched_rows
@@ -306,13 +308,8 @@ def main():
     rate_card_complete = snapshot.get("complete", True)
     if unmatched_count:
         sample = unmatched.select("rate_code", "cur_unit").distinct().limit(5).collect()
-        if rate_card_complete:
-            raise ValueError(
-                "%d CUR rate-code/unit rows did not match Greenpixie factors; sample: %s"
-                % (unmatched_count, ", ".join("%s/%s" % (row.rate_code, row.cur_unit) for row in sample))
-            )
         print(json.dumps({
-            "event": "partial_rate_card_unmatched_cur_rows",
+            "event": "unmatched_cur_rows",
             "count": unmatched_count,
             "sample": ["%s/%s" % (row.rate_code, row.cur_unit) for row in sample],
         }))

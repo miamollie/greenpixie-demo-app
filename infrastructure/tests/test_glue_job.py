@@ -1,7 +1,8 @@
 import json
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
-from unittest.mock import patch
+from io import StringIO
 from urllib.parse import parse_qs, urlparse
 from unittest.mock import patch
 
@@ -218,11 +219,33 @@ class GlueJobTests(unittest.TestCase):
         self.assertEqual(matched, 2)
         self.assertAlmostEqual(totals["AmazonEC2"], 0.6)
 
-    def test_join_fails_when_a_factor_is_missing(self):
-        with self.assertRaisesRegex(ValueError, "did not match a Greenpixie factor"):
-            calculate_rows(
-                [{"pricing_rate_code": "unknown", "pricing_unit": "Hrs"}], {}
-            )
+    def test_join_skips_unmatched_rows_and_logs_warning(self):
+        rows = [
+            {
+                "pricing_rate_code": "sku",
+                "pricing_unit": "Hrs",
+                "line_item_usage_amount": "2",
+                "line_item_product_code": "AmazonEC2",
+            },
+            {
+                "pricing_rate_code": "unknown",
+                "pricing_unit": "Hrs",
+                "line_item_usage_amount": "3",
+                "line_item_product_code": "AmazonS3",
+            },
+        ]
+        output = StringIO()
+        with redirect_stdout(output):
+            totals, matched = calculate_rows(rows, {("sku", "Hrs"): 0.0002})
+
+        self.assertEqual(matched, 1)
+        self.assertAlmostEqual(totals["AmazonEC2"], 0.4)
+        self.assertNotIn("AmazonS3", totals)
+        self.assertEqual(json.loads(output.getvalue()), {
+            "event": "unmatched_cur_rows",
+            "count": 1,
+            "sample": ["unknown/Hrs"],
+        })
 
     def test_merge_rejects_empty_series(self):
         with self.assertRaisesRegex(ValueError, "empty series"):
