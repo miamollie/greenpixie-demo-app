@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "build": "tsc",
-    "test:processing": "npm run build && node --test dist/lambdas/process-cur/logic.test.js",
+    "test:processing": "npm run build && PYTHONPATH=src/glue python3 -m unittest discover -s tests -p test_glue_job.py",
     "synth": "npm run build && AWS_REGION=${AWS_REGION:-eu-north-1} cdk synth",
     "synth:site": "npm run build && if [ ! -f .env ]; then echo 'Missing infrastructure/.env; copy .env.dev to .env and fill in the values.' >&2; exit 1; fi && dotenv -e .env -- cdk synth CarbonVisualiserStack",
     "synth:processing": "npm run build && if [ ! -f .env ]; then echo 'Missing infrastructure/.env; copy .env.dev to .env and fill in the values.' >&2; exit 1; fi && dotenv -e .env -v CDK_PROCESSING_STACK=true -- cdk synth CarbonProcessingStack",
@@ -20,9 +20,5 @@
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2"
   },
-  "dependencies": {
-    "@aws-sdk/client-s3": "^3.1164.0",
-    "@aws-sdk/client-secrets-manager": "^3.1164.0",
-    "csv-parse": "^7.0.3"
-  }
+  "dependencies": {}
 }

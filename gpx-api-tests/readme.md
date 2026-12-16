@@ -23,7 +23,7 @@ k6 run ./load-test.js
 
 ## Outcome
 
-| Run     | Request rate (req/s)                                                                | Parallel VUs            | Period | Outcome                        |
+| Run     | Request rate (req/s)                                                                | Parallel VUs            | Period | Outcome                        |gst
 | ------- | ----------------------------------------------------------------------------------- | ----------------------- | ------ | ------------------------------ |
 | 1       | 1 for 30s, then ramp from 1 to 2                                                    | 2 max                   | 60s    | 65 requests; 8 dropped; no 429 |
 | 2       | 1 for 20s, then ramp 1 to 2, 2 to 3, and 3 to 5                                     | 10 max                  | 80s    | 4 interrupted; no 429          |
