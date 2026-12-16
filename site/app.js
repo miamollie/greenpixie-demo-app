@@ -4,6 +4,7 @@ const svgNamespace = "http://www.w3.org/2000/svg";
 const chartColors = ["#245b43", "#b46545", "#39758a", "#aa8a38", "#715c79"];
 const number = (value) =>
   new Intl.NumberFormat("en", { maximumFractionDigits: 0 }).format(value);
+const demoMode = new URLSearchParams(window.location.search).has("demo");
 let chartModel;
 
 new ResizeObserver(() => {
@@ -218,23 +219,21 @@ function render(data) {
 }
 
 async function loadData() {
-  try {
-    const live = await fetch("/data/emissions.json", { cache: "no-store" });
-    if (live.ok) {
-      const liveData = await live.json();
-      const hasSeries =
-        Array.isArray(liveData.series) && liveData.series.length > 0;
-      const hasObservations =
-        Array.isArray(liveData.observations) &&
-        liveData.observations.length > 0;
-      if (hasSeries || hasObservations) return liveData;
-    }
-  } catch {
-    // Keep the chart available while live data is unavailable.
+  const dataPath = demoMode
+    ? "/data/demo-emissions.json"
+    : "/data/emissions.json";
+  const response = await fetch(dataPath, {
+    cache: demoMode ? "default" : "no-store",
+  });
+  if (!response.ok) {
+    throw new Error(`Emissions data request failed: ${response.status}`);
   }
 
-  const demo = await fetch("/data/demo-emissions.json");
-  if (demo.ok) return await demo.json();
+  const data = await response.json();
+  const hasSeries = Array.isArray(data.series) && data.series.length > 0;
+  const hasObservations =
+    Array.isArray(data.observations) && data.observations.length > 0;
+  if (hasSeries || hasObservations) return data;
   throw new Error("Emissions data could not be loaded");
 }
 

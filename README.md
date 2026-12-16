@@ -14,7 +14,7 @@ It's a demonstration project, not a production-ready carbon-accounting pipeline.
 
 Have a look at the live demo:
 
-**[Carbon Visualiser Demo](https://emissions.miamollie.dev)**
+**[Carbon Visualiser Demo](https://emissions.miamollie.dev/?demo)**
 
 ![Screenshot of the Carbon Visualiser dashboard](./docs/screenshot-live-site.png)
 
